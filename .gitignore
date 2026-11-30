@@ -6,7 +6,6 @@
 
 # Terraform local state and provider cache
 terraform/.terraform/
-terraform/.terraform.lock.hcl
 terraform/*.tfstate
 terraform/*.tfstate.backup
 terraform/*.tfstate.d/
@@ -16,7 +15,6 @@ terraform/.drift.tfplan.json
 
 # Terraform local state and provider cache (Azure root — separate state)
 terraform/azure/.terraform/
-terraform/azure/.terraform.lock.hcl
 terraform/azure/*.tfstate
 terraform/azure/*.tfstate.backup
 terraform/azure/*.tfstate.d/
@@ -47,11 +45,15 @@ scripts/*.log.*
 # EXPLICITLY COMMITTED — do NOT add to .gitignore:
 # ============================================================
 # - terraform/main.tf
-# - terraform/main.tf.with-fixture
-# - terraform/main.tf.without-fixture
+# - terraform/modules/*security/main.tf.with-fixture
+# - terraform/modules/*security/main.tf.without-fixture
 #   toggle-fixture.sh swaps between these. Both must be in the
 #   repo so the toggle is reproducible. PR reviewers MUST check
 #   them on every change.
+# - terraform/.terraform.lock.hcl, terraform/azure/.terraform.lock.hcl
+#   Provider lock files — pin exact provider builds + hashes so local
+#   and CI resolve identical providers. Update with:
+#   terraform providers lock -platform=linux_amd64 -platform=darwin_arm64 -platform=darwin_amd64
 # - terraform/providers.tf
 # - terraform/variables.tf
 # - terraform/outputs.tf
@@ -76,3 +78,9 @@ scripts/*.log.*
 # - podman-compose.yml
 # - README.md
 # - docs/*
+
+# Python / test caches
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/

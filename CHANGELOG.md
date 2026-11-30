@@ -9,6 +9,53 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > newest, into 6 logical phases — not real releases. Short hashes are
 > included per entry so you can trace each line back to `git show <hash>`.
 
+## [0.11.0] - Unreleased — Audit remediation
+
+### Security
+- `data-server.py`: actions are now `POST`-only and need an allowed `Origin`
+  plus a per-process `X-Floci-Token`; `Host` allowlist blocks DNS rebinding;
+  CORS is an origin allowlist instead of `*`; `ThreadingHTTPServer` so an open
+  SSE stream no longer blocks other requests; auto-triggering the GitHub
+  pipeline is opt-in (`--auto-trigger-pipeline`).
+- `auto-fix.yml`: refuses fork PRs, runs tooling from the default branch
+  (the PR checkout is data only), removed the `repository_dispatch` bypass,
+  passes the branch name through `env` (script-injection fix), commits only
+  `terraform/**/*.tf` and aborts if a fixture module changed.
+- Providers can no longer target real clouds: static floci endpoints,
+  loopback-validated endpoint variables, `allowed_account_ids =
+  ["000000000000"]`; removed `localstack_enabled` / `floci_az_enabled`.
+- Supply chain: all actions SHA-pinned, tfsec/trivy checksum-verified,
+  floci images pinned by digest, provider lock files committed, Dependabot.
+- Cloudflare Pages `_headers`: CSP, `nosniff`, `no-referrer`, `DENY` framing.
+
+### Fixed
+- CI growth: cached state is replayed into the fresh emulator
+  (`GROW_REHYDRATE=1`) so the growth counter reflects real resources; the
+  "complete" fast-path now works (`growth-last.json` is cached with state).
+- `toggle-fixture.sh` validated the *old* file before swapping; it now
+  validates the new content and restores on failure.
+- Remediation mapped AVD-AWS-0132 (CMK) to "add encryption"; the correct rule
+  is AVD-AWS-0088. Fixes are now scoped to the named resource block, use the
+  provider-v5 split S3 resources, and the broken S3-logging template
+  (undefined `var.log_bucket_id`) was removed.
+
+### Changed
+- Pipeline: `*/10` cron → hourly; `deploy-local` renamed `validate-and-grow`
+  (it never ran `deploy.sh`); new `lint`, `gate-regression`, advisory `trivy`
+  (SARIF) jobs; Azure is now gated (any HIGH/CRITICAL other than the
+  AVD-AZU-0013 fixture fails); PR comment covers both clouds;
+  `cloudflare/pages-action` (archived) → `cloudflare/wrangler-action`.
+- `scripts/ai/triage.py` → `scripts/autofix/remediate.py` (it is rule-based).
+- `toggle-fixture.sh --cloud aws|azure`; `toggle-fixture-azure.sh` is a shim.
+- New `scripts/lib.sh` (`append_history`, capped at `HISTORY_MAX=200`) replaces
+  12 copy-pasted history blocks.
+
+### Removed
+- Stale pre-module `terraform/main.tf.{with,without}-fixture` snapshots.
+
+### Added
+- `scripts/test-gate.sh`, `tests/` (pytest), `ruff.toml`, `LICENSE` (MIT).
+
 ## [0.10.0] - 2026-08-13 — Phase 2: Azure via floci-az
 
 ### Added

@@ -17,7 +17,7 @@ yourself if you don't trust this file's freshness.
    of the toolchain — `podman`, the pinned `tfsec` path, `curl`/`jq` in the
    shell scripts — has only been validated on WSL2. Running these scripts
    natively on Windows is untested territory, not a supported path.
-   (This applies to *local, manual* script runs. CI's `scan`/`deploy-local`
+   (This applies to *local, manual* script runs. CI's `scan`/`validate-and-grow`
    jobs run on GitHub-hosted `ubuntu-latest` and install their own
    Podman/tfsec fresh per run — see CONTEXT.md. `auto-fix.yml` is the only
    workflow still on the WSL2 `floci-self-hosted` runner.)
@@ -54,7 +54,8 @@ yourself if you don't trust this file's freshness.
    `./scripts/toggle-fixture.sh status`. If it reports `on`, `scan.sh` is
    *supposed* to fail — that's not a bug for you to fix.
 8. **Never hand-edit `terraform/modules/security/main.tf`,
-   `main.tf.with-fixture`, or `main.tf.without-fixture` directly.** Use
+   `main.tf.with-fixture`, or `main.tf.without-fixture` directly (same for
+   `modules/azure-security/`).** Use
    `toggle-fixture.sh {on|off}` to change state, or
    `bootstrap-fixture-snapshots.sh` to regenerate the snapshots after a
    deliberate edit. Both run `terraform validate` before touching disk for
@@ -94,7 +95,7 @@ yourself if you don't trust this file's freshness.
 | `tfsec` | **1.28.5** | `scan.sh` (`required_tfsec="v1.28.5"`, exits 2 on mismatch); `.github/workflows/pipeline.yml`'s `scan` job installs this exact release binary fresh on `ubuntu-latest`, then verifies it, every run |
 | `terraform` | 1.9.8 | Documented only — not version-checked in code |
 | `jq` | 1.7.1 | Documented only (`--rawfile` used elsewhere in the toolchain) |
-| `podman-compose` | 1.6.0 (local WSL2) | Documented only. **CI note:** confirmed via a real CI run — `deploy-local` installs Podman **4.9.3** and podman-compose **1.0.6** from `ubuntu-latest`'s apt repo, not version-pinned in CI, and not the same major versions as local dev (Podman 5.x / podman-compose 1.6.0). |
+| `podman-compose` | 1.6.0 (local WSL2) | Documented only. **CI note:** confirmed via a real CI run — `validate-and-grow` installs Podman **4.9.3** and podman-compose **1.0.6** from `ubuntu-latest`'s apt repo, not version-pinned in CI, and not the same major versions as local dev (Podman 5.x / podman-compose 1.6.0). |
 
 > [!CAUTION]
 > **Do not upgrade tfsec past 1.28.5.** 1.28.10 has a confirmed regression:
@@ -184,20 +185,21 @@ it stops.
 | Task | Script | Notes |
 |---|---|---|
 | Run the security gate | `scripts/scan.sh` | Fails loud if `tfsec` ≠ 1.28.5 |
-| Toggle the demo misconfig | `scripts/toggle-fixture.sh {on\|off\|status}` | `terraform validate`-gated swap |
-| Regenerate fixture snapshots | `scripts/bootstrap-fixture-snapshots.sh` | Only after hand-editing `main.tf`'s fixture region |
+| Toggle the demo misconfig | `scripts/toggle-fixture.sh [--cloud aws\|azure] {on\|off\|status}` | `terraform validate`-gated swap; restores the old file if validate fails |
+| Prove the gate still blocks | `scripts/test-gate.sh` | Fixtures ON ⇒ FAIL, OFF ⇒ PASS for both clouds; side-effect free; runs in CI |
+| Regenerate fixture snapshots | `scripts/bootstrap-fixture-snapshots.sh` | Only after hand-editing `modules/security/main.tf`'s fixture region |
 | Deploy to floci | `scripts/deploy.sh` | Requires gate `PASS` + floci-core reachable |
 | Verify deployed resources | `scripts/verify.sh` | Reads `verify-pending.json`, hits floci's API directly |
 | Check for drift | `scripts/drift-check.sh` | Exit 2 = drift; classifies `safe`/`destructive`/`security_only` |
 | Run the bounded agent | `scripts/agent-loop.sh` | `LOOP_INTERVAL`/`MAX_LOOPS` env overrides |
-| Triage tfsec findings | `scripts/ai/triage.py` | MEDIUM/LOW only; never the fixture |
+| Remediate tfsec findings | `scripts/autofix/remediate.py` | Rule-based templates, MEDIUM/LOW only; never the fixture modules; reverts on failed `validate` |
 | Push dashboard data | `scripts/sync-dashboard.sh` | The only auto-push path — see gate above |
 | Publish the static dashboard | `scripts/deploy-dashboard.sh` | wrangler-based; never touches `terraform/` |
-| Local live-data server | `scripts/data-server.py` | Binds `127.0.0.1` only; hard-coded script allowlist |
+| Local live-data server | `scripts/data-server.py` | Binds `127.0.0.1`; Host + Origin allowlist; actions are `POST` + `X-Floci-Token` only |
 | Bootstrap the CI runner | `scripts/setup-runner.sh` | Needs `GH_RUNNER_TOKEN`; never logs it |
 | Grow the floci stack by one resource | `scripts/grow-stack.sh` | `schedule`-only, or `workflow_dispatch` with `grow: true`; reads `growth-queue.yaml`; never destroys, never skips a failed target |
 | Start floci-az with the netavark/iptables fix applied | `scripts/start-floci-az.sh` | Host-side `systemctl --user set-environment` — required before any Azure sidecar-spawning service (Functions/AKS/Redis/ACR) will work |
-| Toggle the Azure demo misconfig | `scripts/toggle-fixture-azure.sh {on\|off\|status}` | Inverted presence-check vs the AWS toggle — `on` means `network_acls` is absent |
+| Toggle the Azure demo misconfig | `scripts/toggle-fixture-azure.sh {on\|off\|status}` (= `toggle-fixture.sh --cloud azure`) | Inverted presence-check vs the AWS toggle — `on` means `network_acls` is absent |
 | Grow the floci-az stack by one resource | `scripts/grow-stack-azure.sh` | Reads `growth-queue-azure.yaml`; wraps each apply in a wall-clock `timeout` (`APPLY_TIMEOUT_SECONDS`, default 240s) — AWS's script has no such wrapper; **not yet called by `pipeline.yml`** |
 | Verify deployed Azure resources | `scripts/verify-azure.sh` | Full parity, not partial like AWS's `verify.sh`: attempts every address in `growth-queue-azure.yaml`, including the confirmed DNS-hang and confirmed-failed ones. Every check runs under a bounded `timeout` (`CHECK_TIMEOUT_SECONDS`, default 20s); a documented `known_issue` resource never affects the exit code |
 | Check for Azure drift | `scripts/drift-check-azure.sh` | Reads `terraform state list` before planning so a pending "+ create" on a not-yet-grown resource is classified `pending_growth`, not drift — Azure's incremental-growth model has no single full deploy the way AWS's does. Exit 3 = plan itself timed out (a status AWS's `drift-check.sh` has no equivalent of) |

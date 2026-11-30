@@ -31,8 +31,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-DASH_DATA="$ROOT_DIR/dashboard/public/data"
-
 cd "$ROOT_DIR"
 
 # ---- Pre-flight ----------------------------------------------------------
@@ -104,15 +102,12 @@ patterns=(
   'arn:aws:[a-z0-9-]+:[a-z0-9-]*:[0-9]{12}:'   # AWS ARN with real account id
 )
 
-# Normal "ok" ARN prefix the repo uses (floci dummy account)
-ok_arn='arn:aws:[a-z0-9-]+:[a-z0-9-]*:000000000000:'
-
 violations=()
 for pat in "${patterns[@]}"; do
   # We need to catch the AWS ARN pattern BUT allow the floci dummy.
   if [[ "$pat" == arn:aws:* ]]; then
     # Find any arn:aws:...:ACCOUNT:... where ACCOUNT is NOT 000000000000
-    bad_arns="$(echo "$staged_diff" | grep -oE 'arn:aws:[a-z0-9-]+:[a-z0-9-]*:[0-9]+:' | grep -vE ':000000000000:' || true)"
+    bad_arns="$(echo "$staged_diff" | grep -oE 'arn:aws:[a-z0-9-]+:[a-z0-9-]*:[0-9]+:' | grep -vE ':000000000000:' || true)"  # floci dummy account is OK
     if [[ -n "$bad_arns" ]]; then
       violations+=("forbidden AWS ARN with non-floci account: $(echo "$bad_arns" | head -3)")
     fi

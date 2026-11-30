@@ -57,11 +57,11 @@ resource "aws_db_instance" "main" {
   vpc_security_group_ids = [var.security_group_id]
   availability_zone      = "us-east-1a"
 
-  storage_encrypted   = true # SEC_INTENT: EBS encryption at rest (AVD-AWS-0077)
+  storage_encrypted   = true  # SEC_INTENT: EBS encryption at rest (AVD-AWS-0077)
   publicly_accessible = false # SEC_INTENT: no direct internet access (AVD-AWS-0023)
   multi_az            = false # single AZ for sandbox
 
-  backup_retention_period = 7 # SEC_INTENT: 7-day PITR (AVD-AWS-0114)
+  backup_retention_period = 7    # SEC_INTENT: 7-day PITR (AVD-AWS-0114)
   skip_final_snapshot     = true # sandbox only; prod must be false
 
   # tfsec:ignore:AVD-AWS-0076 deletion_protection off in sandbox intentionally.
@@ -132,7 +132,7 @@ resource "aws_msk_cluster" "main" {
     # SEC_INTENT: CMK at-rest encryption for MSK broker storage (AVD-AWS-0179).
     encryption_at_rest_kms_key_arn = var.kms_key_arn
     encryption_in_transit {
-      client_broker = "TLS"  # SEC_INTENT: TLS-only, no plaintext (AVD-AWS-0073)
+      client_broker = "TLS" # SEC_INTENT: TLS-only, no plaintext (AVD-AWS-0073)
       in_cluster    = true
     }
   }
@@ -174,7 +174,7 @@ resource "aws_opensearch_domain" "main" {
   }
 
   domain_endpoint_options {
-    enforce_https       = true                          # SEC_INTENT: no HTTP
+    enforce_https       = true                         # SEC_INTENT: no HTTP
     tls_security_policy = "Policy-Min-TLS-1-2-2019-07" # SEC_INTENT: TLS 1.2+
   }
 

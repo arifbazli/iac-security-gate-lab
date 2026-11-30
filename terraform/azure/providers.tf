@@ -27,16 +27,16 @@ terraform {
     azurerm = {
       source  = "hashicorp/azurerm"
       version = "~> 4.0" # NOT unpinned/>= — v5.x removes skip_provider_registration
-                          # and other 4.x-line arguments. ~> 4.0 (v4.81.0 at time of
-                          # writing) is the line confirmed working end-to-end
-                          # (terraform init + plan against a real floci-az
-                          # container) during this session's verification.
+      # and other 4.x-line arguments. ~> 4.0 (v4.81.0 at time of
+      # writing) is the line confirmed working end-to-end
+      # (terraform init + plan against a real floci-az
+      # container) during this session's verification.
     }
     tls = {
       source  = "hashicorp/tls"
       version = "~> 4.0" # Local-only crypto (generates a throwaway SSH key for
-                          # modules/azure-compute's mocked VM) — no network calls,
-                          # no floci-az interaction, no real credential material.
+      # modules/azure-compute's mocked VM) — no network calls,
+      # no floci-az interaction, no real credential material.
     }
   }
 
@@ -49,7 +49,7 @@ terraform {
 
 # SEC_INTENT: endpoint is floci-az at var.floci_az_endpoint, NOT real Azure.
 #
-# Unlike the aws provider's dynamic "endpoints" block (per-service HTTP
+# Unlike the aws provider's static "endpoints" block (per-service HTTP
 # overrides), azurerm has no per-service endpoint mechanism at all — the
 # whole provider is redirected via `environment`/`metadata_host`, the same
 # mechanism real Azure Stack / sovereign-cloud deployments use: Terraform
@@ -81,16 +81,14 @@ provider "azurerm" {
   features {}
   use_cli = false
 
-  environment   = var.floci_az_enabled ? "stack" : "public"
-  metadata_host = var.floci_az_enabled ? var.floci_az_endpoint : null
+  # SEC_INTENT: always "stack" + a loopback metadata_host (validated in
+  # variables.tf). There is no switch that points this at public Azure.
+  environment   = "stack"
+  metadata_host = var.floci_az_endpoint
 
   # floci-az's entra/oidc mock does not validate bearer tokens
   # ("validate-tokens:false") — any well-formed dummy values work. Same
   # dummy subscription/tenant IDs floci-az itself vends by default.
-  # NOTE: unconditional, same scope as terraform/providers.tf's aws
-  # provider leaving access_key/secret_key = "test" unconditional too —
-  # flipping floci_az_enabled to false does not make this point at real
-  # Azure; only the endpoint discovery is actually toggled.
   subscription_id = "00000000-0000-0000-0000-000000000001"
   tenant_id       = "00000000-0000-0000-0000-000000000002"
   client_id       = "00000000-0000-0000-0000-000000000003"

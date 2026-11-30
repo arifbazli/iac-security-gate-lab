@@ -1,0 +1,17 @@
+# Keeps SHA-pinned actions, the Terraform providers (via the committed lock
+# files) and the digest-pinned floci images up to date with reviewable PRs.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    groups:
+      actions: { patterns: ["*"] }
+
+  - package-ecosystem: terraform
+    directories: ["/terraform", "/terraform/azure"]
+    schedule: { interval: weekly }
+
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule: { interval: weekly }

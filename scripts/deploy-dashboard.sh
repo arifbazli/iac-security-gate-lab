@@ -27,6 +27,9 @@
 # =============================================================================
 set -euo pipefail
 
+# shellcheck source=scripts/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DASHBOARD_DIR="$ROOT_DIR/dashboard/public"
@@ -133,13 +136,7 @@ report="$(jq -n \
 
 mkdir -p "$DASH_DATA"
 hist_file="$DASH_DATA/deploy-history.json"
-hist_tmp="$(mktemp)"
-if [[ -s "$hist_file" ]] && jq -e 'type == "array"' "$hist_file" >/dev/null 2>&1; then
-  jq --argjson r "$report" '. + [$r]' "$hist_file" >"$hist_tmp"
-else
-  echo "[$report]" | jq '.' >"$hist_tmp"
-fi
-mv "$hist_tmp" "$hist_file"
+append_history "$hist_file" "$report"
 
 # Update deploy-last.json with the live URL (do NOT overwrite existing fields
 # that scripts/deploy.sh writes — only add the pages fields if missing).
@@ -147,8 +144,8 @@ last_file="$DASH_DATA/deploy-last.json"
 if [[ -s "$last_file" ]] && jq -e 'type == "object"' "$last_file" >/dev/null 2>&1; then
   jq --arg url "$live_url" --arg ts "$ts" \
     '. + {pages_url: $url, pages_deploy_at: $ts}' \
-    "$last_file" >"$hist_tmp"
-  mv "$hist_tmp" "$last_file"
+    "$last_file" >"$last_file.tmp"
+  mv "$last_file.tmp" "$last_file"
 fi
 
 echo "---- pages deploy complete ----"

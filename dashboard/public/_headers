@@ -1,0 +1,13 @@
+# Cloudflare Pages response headers for the static dashboard.
+# The page only loads its own JS/CSS/JSON, plus (optionally) the local
+# data-server on http://localhost:7788 for live mode.
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://localhost:7788 http://127.0.0.1:7788; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  X-Frame-Options: DENY
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), interest-cohort=()
+  Strict-Transport-Security: max-age=31536000; includeSubDomains
+
+/data/*
+  Cache-Control: no-store

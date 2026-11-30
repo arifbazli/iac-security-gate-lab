@@ -247,7 +247,6 @@ while [[ "$loop_count" -lt "$MAX_LOOPS" ]]; do
   export FLOCI_ENDPOINT="${FLOCI_ENDPOINT:-http://localhost:4566}"
   # (only TF_VAR_localstack_endpoint below is read by providers.tf's
   #  endpoints{} block — see deploy.sh for the full explanation)
-  export TF_VAR_localstack_enabled=true
   export TF_VAR_localstack_endpoint="$FLOCI_ENDPOINT"
 
   apply_output="$(mktemp)"

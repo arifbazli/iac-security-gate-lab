@@ -48,6 +48,9 @@
 # =============================================================================
 set -euo pipefail
 
+# shellcheck source=scripts/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TF_DIR="$ROOT_DIR/terraform"
@@ -107,7 +110,6 @@ export AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-test}"
 export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
 # (only TF_VAR_localstack_endpoint below is read by providers.tf's
 #  endpoints{} block — see deploy.sh for the full explanation)
-export TF_VAR_localstack_enabled=true
 export TF_VAR_localstack_endpoint="$FLOCI_ENDPOINT"
 
 # ---- terraform init (idempotent — makes this script independently runnable)
@@ -117,6 +119,37 @@ terraform init -input=false -no-color >/tmp/grow-init.out 2>&1 \
 
 # ---- Find the next address not yet in state, count how many already are ---
 existing="$(terraform state list 2>/dev/null || true)"
+
+# ---- Optional: rehydrate an ephemeral emulator from cached state ----------
+# In CI the floci container is brand-new on every run, but terraform.tfstate
+# is restored from actions/cache. Without this step the state claims
+# resources exist that the empty emulator has never seen, so the growth
+# counter drifts away from reality. GROW_REHYDRATE=1 re-applies every queued
+# address that is already in state (terraform's refresh sees them missing
+# and re-creates them) BEFORE growing by one more. Local runs against a
+# long-lived emulator leave this off.
+if [[ "${GROW_REHYDRATE:-0}" == "1" ]]; then
+  rehydrate_args=()
+  for addr in "${QUEUE[@]}"; do
+    if grep -qxF "$addr" <<<"$existing"; then
+      rehydrate_args+=("-target=$addr")
+    fi
+  done
+  if [[ "${#rehydrate_args[@]}" -gt 0 ]]; then
+    echo "Rehydrating ${#rehydrate_args[@]} previously-applied resources into the fresh emulator..."
+    if ! terraform apply "${rehydrate_args[@]}" -auto-approve -input=false -no-color \
+         >/tmp/grow-rehydrate.out 2>&1; then
+      echo "FATAL: rehydrate apply failed — state and emulator disagree. See below." >&2
+      cat /tmp/grow-rehydrate.out >&2
+      record="$(jq -n --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --rawfile log /tmp/grow-rehydrate.out \
+        '{timestamp: $ts, status: "rehydrate_failed", next_target: null, error: $log}')"
+      echo "$record" | jq '.' >"$LAST_FILE"
+      append_history "$HIST_FILE" "$record"
+      exit 1
+    fi
+    existing="$(terraform state list 2>/dev/null || true)"
+  fi
+fi
 
 next=""
 applied_count=0
@@ -136,13 +169,7 @@ if [[ -z "$next" ]]; then
   record="$(jq -n --arg ts "$ts" --argjson total "${#QUEUE[@]}" --argjson applied "$applied_count" \
     '{timestamp: $ts, status: "complete", next_target: null, total_queued: $total, applied_count: $applied}')"
   echo "$record" | jq '.' >"$LAST_FILE"
-  hist_tmp="$(mktemp)"
-  if [[ -s "$HIST_FILE" ]] && jq -e 'type == "array"' "$HIST_FILE" >/dev/null 2>&1; then
-    jq --argjson r "$record" '. + [$r]' "$HIST_FILE" >"$hist_tmp"
-  else
-    echo "[$record]" | jq '.' >"$hist_tmp"
-  fi
-  mv "$hist_tmp" "$HIST_FILE"
+  append_history "$HIST_FILE" "$record"
   exit 0
 fi
 
@@ -154,13 +181,7 @@ for kpf in "${KNOWN_PERMANENT_FAILURES[@]:-}"; do
       --argjson applied "$applied_count" \
       '{timestamp: $ts, status: "stalled_known_issue", next_target: $target, total_queued: $total, applied_count: $applied, note: "Documented permanent known issue — apply skipped by design. See CONTEXT.md \"Known floci limitation\" and growth-queue.yaml known_permanent_failures."}')"
     echo "$record" | jq '.' >"$LAST_FILE"
-    hist_tmp="$(mktemp)"
-    if [[ -s "$HIST_FILE" ]] && jq -e 'type == "array"' "$HIST_FILE" >/dev/null 2>&1; then
-      jq --argjson r "$record" '. + [$r]' "$HIST_FILE" >"$hist_tmp"
-    else
-      echo "[$record]" | jq '.' >"$hist_tmp"
-    fi
-    mv "$hist_tmp" "$HIST_FILE"
+    append_history "$HIST_FILE" "$record"
     exit 0
   fi
 done
@@ -182,12 +203,6 @@ else
 fi
 
 echo "$record" | jq '.' >"$LAST_FILE"
-hist_tmp="$(mktemp)"
-if [[ -s "$HIST_FILE" ]] && jq -e 'type == "array"' "$HIST_FILE" >/dev/null 2>&1; then
-  jq --argjson r "$record" '. + [$r]' "$HIST_FILE" >"$hist_tmp"
-else
-  echo "[$record]" | jq '.' >"$hist_tmp"
-fi
-mv "$hist_tmp" "$HIST_FILE"
+append_history "$HIST_FILE" "$record"
 
 [[ "$(echo "$record" | jq -r '.status')" != "failed" ]]

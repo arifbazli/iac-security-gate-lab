@@ -5,10 +5,12 @@ scripts/data-server.py
 Local live-data server for the floci-stack dashboard.
 
 Exposes:
-  GET /data/<file>.json        — serve latest JSON from dashboard/public/data/
-  GET /live                    — SSE stream: pushes all 5 data files every second
-  GET /run/<script>            — trigger a script run on-demand (scan/verify/drift/deploy)
-  GET /health                  — {"ok": true}
+  GET  /health                 — {"ok": true}
+  GET  /data/<file>.json       — serve latest JSON from dashboard/public/data/
+  GET  /live                   — SSE stream: pushes all 5 data files every second
+  GET  /session                — per-process action token (allowed origins only)
+  POST /run/<script>           — run an allowlisted script (scan/verify/drift/deploy)
+  POST /trigger                — fire the GitHub Actions pipeline (repository_dispatch)
 
 Usage
 -----
@@ -27,18 +29,29 @@ SEC_INTENT
 Binds to 127.0.0.1 only — never reachable outside the WSL host.
 Runs scripts from the repo's scripts/ directory only.
 Script allowlist is hard-coded — no arbitrary command execution.
+
+Browser-borne attacks (any web page can send requests to localhost):
+  * Host header must be localhost/127.0.0.1 → blocks DNS-rebinding.
+  * CORS is only granted to ALLOWED_ORIGINS (not "*"), so other sites
+    cannot read any response, including /session.
+  * State-changing endpoints are POST-only, require an allowed Origin, and
+    require the X-Floci-Token header (random per process start). A custom
+    header forces a CORS preflight, which disallowed origins fail.
+  * Auto-triggering the GitHub pipeline is opt-in (--auto-trigger-pipeline).
 """
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
+import secrets
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +72,22 @@ ALLOWED_SCRIPTS: dict[str, Path] = {
     "drift":  SCRIPT_DIR / "drift-check.sh",
     "deploy": SCRIPT_DIR / "deploy.sh",
 }
+
+# ---------------------------------------------------------------------------
+# Browser access control
+# ---------------------------------------------------------------------------
+# Origins allowed to read responses and call POST endpoints. Extend with
+# --allow-origin. "null" (file://) is intentionally NOT allowed — serve the
+# dashboard with `wrangler pages dev dashboard/public` instead.
+ALLOWED_ORIGINS: set[str] = {
+    "http://localhost:8788",
+    "http://127.0.0.1:8788",
+    "https://shift-left-cloud-sandbox.pages.dev",
+}
+ALLOWED_HOSTS: set[str] = {"localhost", "127.0.0.1", "[::1]"}
+
+# Random per-process secret required on every state-changing request.
+ACTION_TOKEN = secrets.token_urlsafe(32)
 
 # ---------------------------------------------------------------------------
 # Data file map — maps SSE key → JSON file
@@ -85,7 +114,8 @@ def trigger_pipeline() -> dict[str, Any]:
 
     url = f"https://api.github.com/repos/{GH_REPO}/dispatches"
     payload = json.dumps({"event_type": "dashboard-refresh"}).encode()
-    req = urllib.request.Request(
+    # URL is a hard-coded https:// constant, so S310 (scheme audit) does not apply.
+    req = urllib.request.Request(  # noqa: S310
         url,
         data=payload,
         headers={
@@ -97,7 +127,7 @@ def trigger_pipeline() -> dict[str, Any]:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=10) as resp:  # noqa: S310
             # 204 No Content = success
             return {"triggered": True, "http_status": resp.status}
     except urllib.error.HTTPError as e:
@@ -124,7 +154,7 @@ def _read_gh_token() -> str:
 # ---------------------------------------------------------------------------
 AUTO_REFRESH: dict[str, int] = {
     "scan":   60,   # tfsec: 60s  (fast, pure static analysis)
-    "verify": 30,   # verify: 30s (direct API call to moto)
+    "verify": 30,   # verify: 30s (direct API calls to floci-core)
     "drift":  45,   # drift-check: 45s (terraform plan)
     # deploy is NOT auto-scheduled — only runs on explicit /run/deploy
 }
@@ -177,9 +207,10 @@ def run_script(name: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Scheduler — auto-runs scripts on their configured intervals
 # ---------------------------------------------------------------------------
-def _scheduler():
+def _scheduler(auto_trigger_pipeline: bool = False):
     """Background thread: runs each auto-scheduled script on its interval.
     Also fires all scripts once immediately at startup so data is never stale.
+    Triggers the GitHub pipeline every 10 min only when auto_trigger_pipeline.
     """
     # Track when each script last ran (epoch seconds)
     last_run: dict[str, float] = {}
@@ -203,8 +234,8 @@ def _scheduler():
                 if not already:
                     run_script(name)
                     last_run[name] = now
-        # Auto-trigger GitHub Actions pipeline every 10 min
-        if now - last_pipeline_trigger >= 600:
+        # Opt-in: auto-trigger GitHub Actions pipeline every 10 min
+        if auto_trigger_pipeline and now - last_pipeline_trigger >= 600:
             result = trigger_pipeline()
             status = "OK" if result.get("triggered") else result.get("error", "?")
             print(f"[data-server] pipeline trigger: {status}")
@@ -246,32 +277,71 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # suppress default access log noise
         pass
 
+    # ── access-control helpers ────────────────────────────────────────────
+    def _origin(self) -> str | None:
+        return self.headers.get("Origin")
+
+    def _origin_allowed(self) -> bool:
+        return self._origin() in ALLOWED_ORIGINS
+
+    def _host_allowed(self) -> bool:
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host.startswith("["):                      # [::1]:7788
+            hostname = host.split("]")[0] + "]"
+        else:
+            hostname = host.rsplit(":", 1)[0] if ":" in host else host
+        return hostname in ALLOWED_HOSTS
+
+    def _token_ok(self) -> bool:
+        supplied = self.headers.get("X-Floci-Token", "")
+        return hmac.compare_digest(supplied, ACTION_TOKEN)
+
     def _cors(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        origin = self._origin()
+        if origin in ALLOWED_ORIGINS:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "X-Floci-Token, Content-Type")
+            # Chrome Private Network Access preflight (public site → localhost)
+            self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Cache-Control", "no-store")
 
+    # ── verbs ─────────────────────────────────────────────────────────────
     def do_OPTIONS(self):
+        if not self._host_allowed() or not self._origin_allowed():
+            self._err(403, "forbidden")
+            return
         self.send_response(204)
         self._cors()
         self.end_headers()
 
     def do_GET(self):
+        if not self._host_allowed():
+            self._err(403, "invalid Host header")
+            return
         path = self.path.split("?")[0].rstrip("/")
 
         # ── /health ────────────────────────────────────────────────────────
         if path == "/health":
-            self._json({"ok": True, "server": "data-server/1.0"})
+            self._json({"ok": True, "server": "data-server/1.1"})
+
+        # ── /session  (hand the action token to an allowed origin) ─────────
+        elif path == "/session":
+            if not self._origin_allowed():
+                self._err(403, "origin not allowed")
+                return
+            self._json({"token": ACTION_TOKEN})
 
         # ── /data/<file>.json ──────────────────────────────────────────────
         elif path.startswith("/data/") and path.endswith(".json"):
             filename = path[len("/data/"):]
             # Security: no path traversal
-            if "/" in filename or ".." in filename:
+            if "/" in filename or "\\" in filename or ".." in filename:
                 self._err(400, "invalid path")
                 return
             fpath = DATA_DIR / filename
-            if not fpath.exists():
+            if not fpath.is_file():
                 self._err(404, "not found")
                 return
             try:
@@ -279,20 +349,38 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._err(500, str(e))
 
-        # ── /run/<script> ──────────────────────────────────────────────────
-        elif path.startswith("/run/"):
-            name = path[len("/run/"):]
-            result = run_script(name)
-            self._json(result)
-
-        # ── /trigger  (fire GitHub Actions pipeline) ───────────────────────
-        elif path == "/trigger":
-            result = trigger_pipeline()
-            self._json(result)
-
         # ── /live  (SSE) ───────────────────────────────────────────────────
         elif path == "/live":
             self._sse()
+
+        elif path == "/trigger" or path.startswith("/run/"):
+            self._err(405, "use POST with X-Floci-Token")
+
+        else:
+            self._err(404, "not found")
+
+    def do_POST(self):
+        # SEC_INTENT: every state-changing action passes all three checks.
+        if not self._host_allowed():
+            self._err(403, "invalid Host header")
+            return
+        if not self._origin_allowed():
+            self._err(403, "origin not allowed")
+            return
+        if not self._token_ok():
+            self._err(401, "missing or invalid X-Floci-Token")
+            return
+        path = self.path.split("?")[0].rstrip("/")
+
+        # ── /run/<script> ──────────────────────────────────────────────────
+        if path.startswith("/run/"):
+            name = path[len("/run/"):]
+            result = run_script(name)
+            self._json(result, 400 if "error" in result else 200)
+
+        # ── /trigger  (fire GitHub Actions pipeline) ───────────────────────
+        elif path == "/trigger":
+            self._json(trigger_pipeline())
 
         else:
             self._err(404, "not found")
@@ -343,21 +431,32 @@ def main():
     parser.add_argument("--port", type=int, default=7788)
     parser.add_argument("--host", type=str, default="127.0.0.1",
                         help="Bind address (default 127.0.0.1 — localhost only)")
+    parser.add_argument("--allow-origin", action="append", default=[],
+                        help="Extra dashboard origin allowed to call this server (repeatable)")
+    parser.add_argument("--auto-trigger-pipeline", action="store_true",
+                        help="Also fire the GitHub pipeline every 10 minutes (off by default)")
+    parser.add_argument("--no-scheduler", action="store_true",
+                        help="Do not auto-run scan/verify/drift in the background")
     args = parser.parse_args()
+    ALLOWED_ORIGINS.update(args.allow_origin)
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Start auto-refresh scheduler
-    sched = threading.Thread(target=_scheduler, daemon=True, name="scheduler")
-    sched.start()
+    if not args.no_scheduler:
+        sched = threading.Thread(target=_scheduler, args=(args.auto_trigger_pipeline,),
+                                 daemon=True, name="scheduler")
+        sched.start()
 
-    server = HTTPServer((args.host, args.port), Handler)
+    # Threading server: an open /live SSE stream must not block other requests.
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    server.daemon_threads = True
     print(f"data-server listening on http://{args.host}:{args.port}")
-    print(f"  /health        — health check")
-    print(f"  /live          — SSE stream (1s updates)")
-    print(f"  /data/<f>.json — serve data file")
-    print(f"  /run/<script>  — trigger script (allowed: {', '.join(ALLOWED_SCRIPTS)})")
-    print(f"  /trigger       — fire GitHub Actions pipeline (repository_dispatch)")
+    print("  GET  /health        — health check")
+    print("  GET  /live          — SSE stream (1s updates)")
+    print("  GET  /data/<f>.json — serve data file")
+    print(f"  POST /run/<script>  — run script (allowed: {', '.join(ALLOWED_SCRIPTS)})")
+    print("  POST /trigger       — fire GitHub Actions pipeline (repository_dispatch)")
+    print(f"  allowed origins: {', '.join(sorted(ALLOWED_ORIGINS))}")
     print(f"  root: {ROOT_DIR}")
     try:
         server.serve_forever()

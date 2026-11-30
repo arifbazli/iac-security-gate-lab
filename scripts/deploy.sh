@@ -29,6 +29,9 @@
 # =============================================================================
 set -euo pipefail
 
+# shellcheck source=scripts/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TF_DIR="$ROOT_DIR/terraform"
@@ -123,7 +126,6 @@ export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
 # but was never read by any .tf file. Removed rather than wired up: with one
 # emulator container per cloud, per-service endpoints would all resolve to
 # the same value anyway.
-export TF_VAR_localstack_enabled=true
 export TF_VAR_localstack_endpoint="$FLOCI_ENDPOINT"
 set -u
 
@@ -171,13 +173,7 @@ event="$(jq -n \
   }')"
 
 # Append to deploy history
-hist_tmp="$(mktemp)"
-if [[ -s "$DEPLOY_HIST" ]] && jq -e 'type == "array"' "$DEPLOY_HIST" >/dev/null 2>&1; then
-  jq --argjson e "$event" '. + [$e]' "$DEPLOY_HIST" >"$hist_tmp"
-else
-  echo "[$event]" | jq '.' >"$hist_tmp"
-fi
-mv "$hist_tmp" "$DEPLOY_HIST"
+append_history "$DEPLOY_HIST" "$event"
 echo "$event" | jq '.' >"$DEPLOY_LAST"
 
 # ---- Tell verify.sh what to check ------------------------------------------
