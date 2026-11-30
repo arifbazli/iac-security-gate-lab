@@ -45,12 +45,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Pull the latest scan data from the most recent pipeline run so the
       # dashboard always shows current gate status even on a CSS-only push.
       - name: Download latest scan artifact (best-effort)
-        uses: dawidd6/action-download-artifact@bf251b5aa9c2f7eeb574a96ee720e24f801b7c11 # v6
+        uses: dawidd6/action-download-artifact@a92c7ae74cf1df8810783758581e485ac3aaa309 # v28
         with:
           workflow: pipeline.yml
           name: scan-result
@@ -59,7 +59,7 @@ jobs:
         continue-on-error: true
 
       - name: Publish to Cloudflare Pages
-        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
         env:
           # Use a preview branch for manual non-production runs.
           PAGES_BRANCH: ${{ github.event.inputs.environment == 'preview' && 'preview' || 'main' }}
