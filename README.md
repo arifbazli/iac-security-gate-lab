@@ -1,6 +1,6 @@
-# floci-stack — Shift-Left Cloud Security Sandbox
+# iac-security-gate-lab — Shift-Left IaC Security Sandbox
 
-[![Shift-Left Security Pipeline](https://github.com/arifbazli/shift-left-cloud-sandbox/actions/workflows/pipeline.yml/badge.svg)](https://github.com/arifbazli/shift-left-cloud-sandbox/actions/workflows/pipeline.yml)
+[![Shift-Left Security Pipeline](https://github.com/arifbazli/iac-security-gate-lab/actions/workflows/pipeline.yml/badge.svg)](https://github.com/arifbazli/iac-security-gate-lab/actions/workflows/pipeline.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A local, zero-cost sandbox for practising **shift-left IaC security** on AWS
@@ -14,6 +14,7 @@ hard-wired to loopback, the endpoint variables reject non-loopback values,
 and the AWS provider only accepts floci's fake account `000000000000`.
 
 **Live dashboard:** https://shift-left-cloud-sandbox.pages.dev
+(the Cloudflare Pages project keeps its original name so this URL stays stable)
 
 ## How it works
 
@@ -33,8 +34,8 @@ terraform/ ──► tfsec gate ──► PASS ──► terraform apply ──�
 ## Quick start
 
 ```bash
-git clone https://github.com/arifbazli/shift-left-cloud-sandbox.git
-cd shift-left-cloud-sandbox
+git clone https://github.com/arifbazli/iac-security-gate-lab.git
+cd iac-security-gate-lab
 ./scripts/start-floci-az.sh                  # floci-core (:4566) + floci-az (:4577)
 ./scripts/scan.sh                            # tfsec gate (AWS + Azure)
 ./scripts/toggle-fixture.sh status           # is the AWS demo misconfig on?

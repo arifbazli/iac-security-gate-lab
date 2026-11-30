@@ -67,7 +67,7 @@ tar xzf actions-runner-linux-x64.tar.gz
 
 # Configure (Settings → Actions → Runners → New self-hosted runner):
 ./config.sh \
-  --url https://github.com/arifbazli/shift-left-cloud-sandbox \
+  --url https://github.com/arifbazli/iac-security-gate-lab \
   --token <TOKEN> \
   --labels floci-self-hosted \
   --name  floci-wsl-runner \

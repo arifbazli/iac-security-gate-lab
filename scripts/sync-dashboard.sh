@@ -47,7 +47,7 @@ fi
 
 if ! git remote get-url origin >/dev/null 2>&1; then
   echo "FATAL: no 'origin' remote configured." >&2
-  echo "  Run: gh repo create arifbazli/shift-left-cloud-sandbox --source=. --remote=origin" >&2
+  echo "  Run: gh repo create arifbazli/iac-security-gate-lab --source=. --remote=origin" >&2
   exit 2
 fi
 

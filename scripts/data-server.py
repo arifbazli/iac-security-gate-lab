@@ -104,7 +104,7 @@ DATA_FILES: dict[str, Path] = {
 # GitHub pipeline trigger — fires repository_dispatch on the repo
 # Requires GH_TOKEN env var (gh auth token) with repo scope.
 # ---------------------------------------------------------------------------
-GH_REPO = "arifbazli/shift-left-cloud-sandbox"
+GH_REPO = "arifbazli/iac-security-gate-lab"
 
 def trigger_pipeline() -> dict[str, Any]:
     """POST a repository_dispatch event to trigger the GitHub Actions pipeline."""

@@ -20,7 +20,7 @@
 #   bash scripts/setup-runner.sh
 #
 # The runner token is single-use and expires after 1 hour. Generate it at:
-#   https://github.com/arifbazli/shift-left-cloud-sandbox/settings/actions/runners/new
+#   https://github.com/arifbazli/iac-security-gate-lab/settings/actions/runners/new
 #
 # SEC_INTENT:
 #   The token is consumed only via the env variable; it is never written to
@@ -31,7 +31,7 @@ set -euo pipefail
 
 RUNNER_VERSION="2.317.0"
 RUNNER_DIR="${HOME}/actions-runner"
-REPO_URL="https://github.com/arifbazli/shift-left-cloud-sandbox"
+REPO_URL="https://github.com/arifbazli/iac-security-gate-lab"
 RUNNER_LABEL="floci-self-hosted"
 RUNNER_NAME="floci-wsl-runner"
 
