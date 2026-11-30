@@ -26,7 +26,7 @@ terraform {
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
-      version = "~> 4.0" # NOT unpinned/>= — v5.x removes skip_provider_registration
+      version = "~> 5.15" # NOT unpinned/>= — v5.x removes skip_provider_registration
       # and other 4.x-line arguments. ~> 4.0 (v4.81.0 at time of
       # writing) is the line confirmed working end-to-end
       # (terraform init + plan against a real floci-az
