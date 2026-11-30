@@ -75,6 +75,9 @@
 # =============================================================================
 set -euo pipefail
 
+# shellcheck source=scripts/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TF_DIR="$ROOT_DIR/terraform/azure"
@@ -140,7 +143,6 @@ if ! curl -sf -m 5 -o "$cert_file" "$FLOCI_AZ_ENDPOINT/_floci/tls-cert" 2>/dev/n
   exit 2
 fi
 export SSL_CERT_FILE="$cert_file"
-export TF_VAR_floci_az_enabled=true
 export TF_VAR_floci_az_endpoint="${FLOCI_AZ_ENDPOINT#*://}"
 
 # ---- terraform init (idempotent) -------------------------------------------
@@ -169,13 +171,7 @@ if [[ -z "$next" ]]; then
   record="$(jq -n --arg ts "$ts" --argjson total "${#QUEUE[@]}" --argjson applied "$applied_count" \
     '{timestamp: $ts, status: "complete", next_target: null, total_queued: $total, applied_count: $applied}')"
   echo "$record" | jq '.' >"$LAST_FILE"
-  hist_tmp="$(mktemp)"
-  if [[ -s "$HIST_FILE" ]] && jq -e 'type == "array"' "$HIST_FILE" >/dev/null 2>&1; then
-    jq --argjson r "$record" '. + [$r]' "$HIST_FILE" >"$hist_tmp"
-  else
-    echo "[$record]" | jq '.' >"$hist_tmp"
-  fi
-  mv "$hist_tmp" "$HIST_FILE"
+  append_history "$HIST_FILE" "$record"
   exit 0
 fi
 
@@ -204,12 +200,6 @@ else
 fi
 
 echo "$record" | jq '.' >"$LAST_FILE"
-hist_tmp="$(mktemp)"
-if [[ -s "$HIST_FILE" ]] && jq -e 'type == "array"' "$HIST_FILE" >/dev/null 2>&1; then
-  jq --argjson r "$record" '. + [$r]' "$HIST_FILE" >"$hist_tmp"
-else
-  echo "[$record]" | jq '.' >"$hist_tmp"
-fi
-mv "$hist_tmp" "$HIST_FILE"
+append_history "$HIST_FILE" "$record"
 
 [[ "$(echo "$record" | jq -r '.status')" == "applied" ]]

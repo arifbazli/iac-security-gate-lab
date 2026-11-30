@@ -270,7 +270,6 @@ while [[ "$loop_count" -lt "$MAX_LOOPS" ]]; do
         '{state_snapshot: $snap, loop: $loop, targets: ($t | split("\n") | map(select(length>0)))}')"
 
   export SSL_CERT_FILE="$cert_file"
-  export TF_VAR_floci_az_enabled=true
   export TF_VAR_floci_az_endpoint="${FLOCI_AZ_ENDPOINT#*://}"
 
   apply_output="$(mktemp)"

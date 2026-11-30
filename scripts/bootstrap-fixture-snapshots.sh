@@ -3,12 +3,12 @@
 # scripts/bootstrap-fixture-snapshots.sh
 # =============================================================================
 # Purpose
-#   Regenerate terraform/main.tf.with-fixture and terraform/main.tf.without-fixture
-#   from the currently-checked-out main.tf. Use this after editing the fixture
-#   region of main.tf by hand.
+#   Regenerate terraform/modules/security/main.tf.{with,without}-fixture from
+#   the currently-checked-out terraform/modules/security/main.tf (AWS fixture
+#   only). Use this after editing the fixture region of that file by hand.
 #
 # Usage
-#   1. Edit terraform/main.tf to contain the fixture (the "on" state)
+#   1. Edit terraform/modules/security/main.tf to contain the fixture (the "on" state)
 #   2. Run this script
 #   3. Commit all three files
 #
@@ -25,9 +25,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TF_DIR="$SCRIPT_DIR/../terraform"
-MAIN="$TF_DIR/main.tf"
-ON_SNAPSHOT="$TF_DIR/main.tf.with-fixture"
-OFF_SNAPSHOT="$TF_DIR/main.tf.without-fixture"
+MAIN="$TF_DIR/modules/security/main.tf"
+ON_SNAPSHOT="$MAIN.with-fixture"
+OFF_SNAPSHOT="$MAIN.without-fixture"
 
 if [[ ! -f "$MAIN" ]]; then
   echo "FATAL: $MAIN not found." >&2
@@ -36,7 +36,7 @@ fi
 
 # Verify main.tf is in the ON state (fixture resource uncommented).
 if ! grep -qE '^resource "aws_iam_policy" "fixtures_admin"' "$MAIN"; then
-  echo "FATAL: main.tf is not in the ON state." >&2
+  echo "FATAL: $MAIN is not in the ON state." >&2
   echo "  Edit it so the fixture resource is uncommented, then re-run." >&2
   exit 2
 fi
@@ -91,11 +91,17 @@ with open(dst, 'w') as f:
 PY
 echo "Wrote $OFF_SNAPSHOT"
 
-# Verify both files are valid HCL
-echo "--- terraform validate on each ---"
+# Verify both snapshots are valid HCL by validating the root with each one
+# in place, then restore main.tf (which is in the ON state).
+echo "--- terraform validate with each snapshot ---"
 TERRAFORM_BIN="${TERRAFORM_BIN:-terraform}"
+[[ -d "$TF_DIR/.terraform" ]] || "$TERRAFORM_BIN" -chdir="$TF_DIR" init -backend=false -input=false -no-color >/dev/null
+backup="$(mktemp)"
+cp "$MAIN" "$backup"
+trap 'cp "$backup" "$MAIN"; rm -f "$backup"' EXIT
 for f in "$ON_SNAPSHOT" "$OFF_SNAPSHOT"; do
-  if "$TERRAFORM_BIN" -chdir="$TF_DIR" validate -no-color; then
+  cp "$f" "$MAIN"
+  if "$TERRAFORM_BIN" -chdir="$TF_DIR" validate -no-color >/dev/null; then
     echo "  ✓ $f"
   else
     echo "  ✗ $f (validation failed)" >&2

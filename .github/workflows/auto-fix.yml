@@ -1,124 +1,126 @@
 # =============================================================================
-# .github/workflows/auto-fix.yml
+# .github/workflows/auto-fix.yml — rule-based remediation of tfsec findings
 # =============================================================================
-# Automated remediation workflow — triggered by the "auto-fix" label on a PR
-# or a repository_dispatch event from the agent loop.
+# Triggered ONLY by a maintainer applying the "auto-fix" label to a PR from a
+# branch in THIS repository. Runs scripts/autofix/remediate.py, which applies
+# templated MEDIUM/LOW fixes and never touches the fixture modules.
 #
-# SEC_INTENT: auto-fix ONLY operates within the agent allowlist
-# (scripts/agent-loop.sh). It can never:
-#   - Delete terraform resources
-#   - Modify the fixture (modules/security/main.tf)
-#   - Push directly to main (always opens a PR)
-#   - Run without a human applying the "auto-fix" label first
-#
-# Allowlisted remediation categories (enforced in triage.py):
-#   - Add missing encryption flags on new resources
-#   - Enable versioning / logging / access control on S3
-#   - Fix MEDIUM/LOW issues flagged in tfsec output
-#   HIGH/CRITICAL findings with the fixture signature are blocked.
+# SEC_INTENT (hardening vs. the original version):
+#   * Fork PRs are refused outright — this job runs on a self-hosted runner
+#     with a write token, so it must never execute code an outsider wrote.
+#   * The remediation script and scan.sh are executed from the trusted
+#     default branch (checked out to ./trusted), NOT from the PR branch.
+#     The PR checkout is treated as data: only *.tf files are edited/committed.
+#   * repository_dispatch was removed: it bypassed the "human applies the
+#     label" control. Use the label (or workflow_dispatch on a PR branch).
+#   * Never pushes to main; only to the PR's own head branch.
 # =============================================================================
 
-name: Auto-Fix (Agent Loop)
+name: Auto-Fix (rule-based remediation)
 
 on:
   pull_request:
     types: [labeled]
-  repository_dispatch:
-    types: [trigger-auto-fix]
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+
+concurrency:
+  group: auto-fix-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
 
 jobs:
   auto-fix:
-    name: "agent-loop remediation"
+    name: "remediate tfsec findings"
     runs-on: floci-self-hosted
-    # Only trigger when the "auto-fix" label is applied to a PR,
-    # or via repository_dispatch. Never run on bare pushes.
-    if: |
-      (github.event_name == 'pull_request' && github.event.label.name == 'auto-fix') ||
-      github.event_name == 'repository_dispatch'
+    if: >
+      github.event.label.name == 'auto-fix' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref != github.event.repository.default_branch
+    permissions:
+      contents: write
+      pull-requests: write
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout trusted tooling (default branch)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          # Check out the PR branch so fixes land on the right branch.
-          ref: ${{ github.event.pull_request.head.ref || github.event.client_payload.branch || 'main' }}
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Checkout PR branch (data only)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          path: pr
           fetch-depth: 0
 
-      # SEC_INTENT: NOT --force-all-dirs. That flag makes tfsec treat every
-      # subdirectory as its own scan root, and since terraform/azure/ lives
-      # physically inside terraform/, it leaks Azure's findings (including
-      # its own AVD-AZU-0013 fixture) into what triage.py treats as an
-      # AWS-only report -- the same bug confirmed and fixed in scan.sh; this
-      # invocation was missed at the time since auto-fix.yml wasn't touched
-      # during the Azure work. Module-graph resolution alone is sufficient.
-      - name: Run tfsec (pre-fix baseline)
+      - name: tfsec (pre-fix baseline, AWS root only)
         run: |
-          tfsec terraform/ -f json --no-color \
-            2>/dev/null | grep -v '^=' | python3 -c "
-          import sys, json
-          raw = sys.stdin.read()
-          idx = raw.find('{')
-          d = json.loads(raw[idx:]) if idx >= 0 else {'results': []}
-          with open('/tmp/tfsec-pre-fix.json', 'w') as f:
-              json.dump(d, f)
-          results = d.get('results', [])
-          hi = [r for r in results if r['severity'] in ('HIGH','CRITICAL')]
-          print(f'Pre-fix: {len(results)} total, {len(hi)} HIGH/CRITICAL')
-          "
+          set +e
+          tfsec pr/terraform -f json --no-color > /tmp/tfsec-pre-fix.json 2>/dev/null
+          rc=$?
+          set -e
+          if [[ $rc -ge 2 ]]; then echo "::error::tfsec failed (exit $rc)"; exit 1; fi
+          jq -r '"Pre-fix: \(.results // [] | length) findings"' /tmp/tfsec-pre-fix.json
 
-      # SEC_INTENT: triage.py reads the tfsec output and applies ONLY
-      # allowlisted remediations. It refuses to touch the fixture or delete
-      # any resource blocks.
-      - name: Run AI triage (scripts/ai/triage.py)
-        env:
-          TRIAGE_INPUT: /tmp/tfsec-pre-fix.json
-          TRIAGE_TF_DIR: ${{ github.workspace }}/terraform
-          TRIAGE_DRY_RUN: "false"
+      - name: Remediate (trusted scripts/autofix/remediate.py)
+        working-directory: pr/terraform
         run: |
-          python3 scripts/ai/triage.py \
+          terraform init -backend=false -input=false -no-color >/dev/null
+          python3 "$GITHUB_WORKSPACE/trusted/scripts/autofix/remediate.py" \
             --input  /tmp/tfsec-pre-fix.json \
-            --tf-dir terraform/ \
-            --output /tmp/triage-report.json
+            --tf-dir . \
+            --output /tmp/remediation-report.json
 
-      - name: Validate post-fix terraform
+      - name: Re-run gate (trusted scripts/scan.sh against the PR tree)
         run: |
-          cd terraform && terraform init -no-color -input=false && terraform validate -no-color
+          # scan.sh resolves terraform/ relative to its own location, so run
+          # the trusted copy against the PR's terraform tree via a temp root.
+          work="$(mktemp -d)"
+          cp -r trusted/scripts "$work/scripts"
+          cp -r pr/terraform "$work/terraform"
+          DASH_DATA="$work/data" bash "$work/scripts/scan.sh"
 
-      - name: Run tfsec (post-fix verification)
-        run: bash scripts/scan.sh
-
-      - name: Commit fixes
+      - name: Commit fixes (terraform/**/*.tf only)
+        working-directory: pr
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}   # never inline into the script
         run: |
-          git config user.name  "floci-agent-loop"
-          git config user.email "agent@floci-stack.local"
-          git add terraform/
-          # Only commit if there are actual changes.
+          git config user.name  "floci-autofix[bot]"
+          git config user.email "autofix@floci-stack.local"
+          git add -- 'terraform/*.tf' 'terraform/**/*.tf'
+          # Belt and braces: refuse to commit anything in the fixture modules.
+          if git diff --cached --name-only | grep -E '^terraform/modules/(azure-)?security/'; then
+            echo "::error::remediation touched a protected fixture module — aborting"; exit 1
+          fi
           if git diff --cached --quiet; then
-            echo "No terraform changes to commit — triage was a no-op."
+            echo "No terraform changes — remediation was a no-op."
           else
-            git commit -m "fix(agent-loop): automated tfsec remediation
-
-          Applied by scripts/ai/triage.py from tfsec output.
-          Allowlist: encryption flags, S3 settings, MEDIUM/LOW only.
-          Fixture (modules/security/main.tf) not touched.
-          "
-            git push
+            git commit -m "fix(autofix): templated tfsec remediation" \
+              -m "Applied by scripts/autofix/remediate.py (MEDIUM/LOW allowlist only)."
+            git push origin "HEAD:refs/heads/${HEAD_REF}"
           fi
 
-      - name: Post triage report as PR comment
-        if: github.event_name == 'pull_request'
-        uses: peter-evans/create-or-update-comment@v3
+      - name: Build report comment
+        id: report
+        run: |
+          # shellcheck disable=SC2016
+          {
+            echo 'body<<EOF_BODY'
+            echo '## 🔧 Auto-Fix Report'
+            echo
+            echo '| Rule | Resource | Status | Reason |'
+            echo '|---|---|---|---|'
+            jq -r '.results[] | "| `\(.rule_id)` | `\(.resource)` | \(.status) | \(.reason // .description // "") |"' /tmp/remediation-report.json
+            echo
+            echo '> Fixture modules (`modules/security/`, `modules/azure-security/`) are never modified.'
+            echo 'EOF_BODY'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Post report
+        uses: peter-evans/create-or-update-comment@71345be0265236311c031f5c7866368bd1eff043 # v4
         with:
           issue-number: ${{ github.event.pull_request.number }}
-          body: |
-            ## 🤖 Auto-Fix Report
-
-            Agent loop ran `scripts/ai/triage.py` against tfsec output.
-            See commit for applied changes. Gate re-ran post-fix.
-
-            > Fixture (`modules/security/main.tf`) was **not** modified.
-          edit-mode: replace
+          body: ${{ steps.report.outputs.body }}

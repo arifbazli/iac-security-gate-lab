@@ -31,9 +31,9 @@ non-Mermaid viewers, but GitHub renders the blocks below natively.
 flowchart LR
     PR[Pull Request] -->|push/PR| GH[GitHub Actions]
 
-    subgraph CI ["CI — floci-self-hosted runner"]
+    subgraph CI ["CI — GitHub-hosted ubuntu-latest"]
         GH --> SCAN[scan\ntfsec gate]
-        SCAN -->|PASS| DEPLOY[deploy-local\nterraform apply]
+        SCAN -->|PASS| DEPLOY[validate-and-grow\nvalidate + 1-resource apply]
         SCAN -->|FAIL| BLOCK[blocked ❌]
         SCAN --> COMMENT[pr-comment\ngate summary]
     end
@@ -46,7 +46,7 @@ flowchart LR
         DEPLOY --> VERIFY[verify.sh]
         VERIFY --> DRIFT[drift-check.sh]
         DRIFT -->|safe drift\n+ gate PASS| AGENT[agent-loop.sh]
-        AGENT -->|HIGH/CRITICAL| TRIAGE[ai/triage.py\nallowlist only]
+        AGENT -->|MEDIUM/LOW| TRIAGE[autofix/remediate.py\nallowlist only]
     end
 
     DEPLOY --> DASH[(dashboard JSON)]
@@ -308,7 +308,7 @@ leap of faith:
   a shift-left CI demo needs something fast, free, and reachable with zero
   setup, not full API fidelity.
 - **CI and local dev still run two different Podman versions**, independent
-  of the emulator swap. `deploy-local`
+  of the emulator swap. `validate-and-grow` (formerly `deploy-local`)
   installs whatever Ubuntu 24.04's apt repo ships (currently Podman 4.9.x)
   fresh on every `ubuntu-latest` run; local WSL2 development is documented
   and validated against Podman 5.x (see SKILL.md). Nothing in `scripts/`
@@ -391,11 +391,12 @@ One resource, `aws_iam_policy.fixtures_admin` in
 guaranteed to catch. It exists to give the pipeline something real to gate on.
 
 - **Toggled by file swap, not by editing HCL.** `scripts/toggle-fixture.sh`
-  copies between three committed files — `main.tf`, `main.tf.with-fixture`,
-  `main.tf.without-fixture` — and runs `terraform validate` before the swap is
-  made permanent. No sed/regex on HCL; `cp` is deterministic and reversible.
-- **Hard-blocked from auto-remediation everywhere.** `scripts/ai/triage.py`
-  keeps `AVD-AWS-0057` in a `FIXTURE_RULES` frozenset it will never touch;
+  copies between three committed files in `modules/security/` — `main.tf`,
+  `main.tf.with-fixture`, `main.tf.without-fixture` — runs `terraform validate`
+  on the new content, and restores the previous file if validation fails.
+  `scripts/test-gate.sh` (run in CI) proves fixture ON ⇒ gate FAIL. No sed/regex on HCL; `cp` is deterministic and reversible.
+- **Hard-blocked from auto-remediation everywhere.** `scripts/autofix/remediate.py`
+  keeps `AVD-AWS-0057`/`AVD-AZU-0013` in a `FIXTURE_RULES` frozenset it will never touch;
   `scripts/agent-loop.sh` doesn't edit `*.tf` at all. This is enforced in two
   independent places on purpose.
 - **Requires human review.** `.github/CODEOWNERS` pins
@@ -440,7 +441,7 @@ layer rather than assumed:
   `[vars]`, `[[kv_namespaces]]`, `[[d1_databases]]`, or Workers — it's
   Cloudflare Pages serving files, full stop.
 - **Publishing runs entirely on GitHub-hosted runners now, not a
-  self-hosted one** — for the pipeline's `scan`/`deploy-local`/
+  self-hosted one** — for the pipeline's `scan`/`validate-and-grow`/
   `publish-dashboard`/`pr-comment` jobs. As of this change they all run on
   `ubuntu-latest`, installing a pinned `tfsec` 1.28.5 and a fresh
   Podman/podman-compose every run, then spinning up an ephemeral floci-core
@@ -694,6 +695,14 @@ exactly one new resource per scheduled CI run, using
 `terraform apply -target=<address>` against the ordered list in
 [`growth-queue.yaml`](growth-queue.yaml).
 
+- **Ephemeral emulator, cached state.** CI starts a brand-new, empty
+  floci-core every run while `terraform.tfstate` (plus `growth-last.json`)
+  is restored from `actions/cache`. `GROW_REHYDRATE=1` makes
+  `grow-stack.sh` first re-apply every already-applied queue address so the
+  emulator matches state *before* growing by one more; a rehydrate failure is
+  recorded as `status: "rehydrate_failed"`. Local runs against a long-lived
+  emulator leave it off.
+
 - **No `.tf` edits, ever.** Every address in `growth-queue.yaml` already
   exists in `terraform/modules/**/*.tf` — the queue only *sequences* existing
   resources, it never defines new ones. `-target` just constrains which
@@ -747,6 +756,25 @@ exactly one new resource per scheduled CI run, using
   per-resource timeout table would let those fail fast without risking
   the slow-but-working ones, not built, out of scope for this phase.
 
+## Scanner coverage and the Trivy migration
+
+tfsec is in maintenance mode (folded into Trivy), and 1.28.5 is pinned only
+because later 1.28.x builds mishandle `tfsec:ignore`. The advisory `trivy`
+CI job uploads `trivy config` results to GitHub code scanning so the two can
+be compared before switching the gate. As of this change Trivy 0.76.2 reports
+three Azure CRITICALs that tfsec 1.28.5 does not:
+
+| Rule | Location | Note |
+|---|---|---|
+| AZU-0004 | `modules/azure-compute/main.tf` (Function App) | `https_only` not set |
+| AZU-0012 | `modules/azure-compute/main.tf` (storage account) | network rules default action not `Deny` |
+| AZU-0012 | `modules/azure-storage/main.tf` (storage account) | same |
+
+Migration plan: (1) fix or explicitly `trivy:ignore` those with a written
+reason, checking floci-az still accepts the change; (2) teach `scan.sh` to
+parse `trivy config -f json` (`Results[].Misconfigurations[]`); (3) make
+`test-gate.sh` pass on Trivy; (4) drop tfsec and its version pin.
+
 ## Security decisions in code
 
 Every non-obvious security decision in this repo is tagged `SEC_INTENT:` at
@@ -763,13 +791,13 @@ in someone's head. This table collects them in one place.
 | `scripts/deploy.sh` | The single reachable path from "gate passed" to "resources created." Re-validates the gate itself rather than trusting the caller ran `scan.sh` correctly. |
 | `scripts/verify.sh` | Treats `terraform.tfstate` as untrusted. Verification never reads state — only the outputs `deploy.sh` captured, checked directly against floci's API. |
 | `scripts/drift-check.sh` | Drift is the agent's *only* legitimate trigger for `terraform apply` — deliberately not conflated with "a security finding needs fixing," which has its own separate gate. |
-| `scripts/ai/triage.py` | Hard-coded, non-configurable blocklist: never touches `modules/security/main.tf`, never touches the fixture's rule ID (`AVD-AWS-0057`), never removes a `resource` block, only acts on MEDIUM/LOW severity. |
-| `scripts/data-server.py` | Binds `127.0.0.1` only. Script execution goes through a hard-coded allowlist (`scan`/`verify`/`drift`/`deploy`) — no arbitrary command execution from the `/run/<name>` endpoint. |
+| `scripts/autofix/remediate.py` | Hard-coded, non-configurable blocklist: never touches `modules/security/` or `modules/azure-security/`, never the fixture rule IDs (`AVD-AWS-0057`, `AVD-AZU-0013`), never removes anything, only acts on MEDIUM/LOW, edits only the one resource block a finding names, and reverts every change if `terraform validate` fails. |
+| `scripts/data-server.py` | Binds `127.0.0.1` only; rejects non-loopback `Host` headers (DNS rebinding); CORS only for an origin allowlist (never `*`). Actions (`POST /run/<name>`, `POST /trigger`) need an allowed `Origin` **and** a per-process `X-Floci-Token`, so a random web page cannot trigger `deploy.sh` or a GitHub dispatch. Script execution still goes through a hard-coded allowlist. |
 | `scripts/sync-dashboard.sh` | The only script in the repo allowed to push automatically, and only for `dashboard/public/data/*.json` — anything else staged aborts the run before the credential gate even runs. |
 | `.github/CODEOWNERS` | Gate scripts, the fixture, and `.github/` itself require human review — and the agent-loop's bot account is explicitly excluded from owning these paths, so it can never approve its own PRs. |
-| `.github/workflows/pipeline.yml` | `scan` is the one chokepoint job; `deploy-local` and `publish-dashboard` only run after it exits 0. |
-| `.github/workflows/pipeline.yml` | `scan`/`deploy-local` run on ephemeral `ubuntu-latest` runners, each installing its own pinned `tfsec` and fresh Podman — no shared, persistent state between CI runs and no dependency on the local WSL2 machine being online. `auto-fix.yml` is the only workflow still tied to `floci-self-hosted`. |
-| `.github/workflows/auto-fix.yml` | Auto-fix only runs behind an explicit human-applied `auto-fix` label (or an internal dispatch) — never on a bare push — and always opens a PR rather than pushing to `main`. |
+| `.github/workflows/pipeline.yml` | `scan` is the one chokepoint job (AWS gate + fixture-aware Azure gate); `validate-and-grow` and `publish-dashboard` only run after it, `lint` and `gate-regression` succeed. Actions are SHA-pinned, tfsec/trivy are checksum-verified. |
+| `.github/workflows/pipeline.yml` | `scan`/`validate-and-grow` run on ephemeral `ubuntu-latest` runners, each installing its own pinned `tfsec` and fresh Podman — no shared, persistent state between CI runs and no dependency on the local WSL2 machine being online. `auto-fix.yml` is the only workflow still tied to `floci-self-hosted`. |
+| `.github/workflows/auto-fix.yml` | Auto-fix only runs behind an explicit human-applied `auto-fix` label on a same-repo PR (fork PRs refused; `repository_dispatch` removed). Tooling runs from the default branch, the PR checkout is data only, and it pushes only to the PR branch, never `main`. |
 | `.github/workflows/deploy-dashboard.yml` | Dashboard publish is treated as read-only w.r.t. infra, which is why it's allowed to deploy independently of the tfsec/terraform jobs. |
 | `wrangler.toml` | No `[vars]`, no KV, no D1, no Workers — kept empty deliberately so the "static assets only" claim is enforced by the config, not just documentation. |
 | `scripts/grow-stack.sh` | Applies exactly one `-target` per invocation, never advances past a failed target, never destroys, never edits `*.tf` — same "make the dangerous action impossible" philosophy as `agent-loop.sh`, independently implemented rather than shared. |

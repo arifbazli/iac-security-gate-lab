@@ -1,0 +1,15 @@
+target-version = "py310"
+line-length = 130
+
+[lint]
+select = ["E", "F", "W", "B", "UP", "S"]
+ignore = [
+  "E501",   # long lines are allowed in tables/strings
+  "S603",   # subprocess with a fixed argv list is intentional here
+  "S607",   # terraform/gh/bash resolved from PATH on purpose
+  "S101",   # assert is fine in tests
+  "UP017",  # keep timezone.utc (works on 3.10)
+]
+
+[lint.per-file-ignores]
+"tests/*" = ["S", "B"]

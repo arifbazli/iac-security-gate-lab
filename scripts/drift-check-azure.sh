@@ -63,6 +63,9 @@
 # =============================================================================
 set -uo pipefail
 
+# shellcheck source=scripts/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TF_DIR="$ROOT_DIR/terraform/azure"
@@ -95,7 +98,6 @@ if ! curl -sf -m 5 -o "$cert_file" "$FLOCI_AZ_ENDPOINT/_floci/tls-cert" 2>/dev/n
   exit 2
 fi
 export SSL_CERT_FILE="$cert_file"
-export TF_VAR_floci_az_enabled=true
 export TF_VAR_floci_az_endpoint="${FLOCI_AZ_ENDPOINT#*://}"
 
 # ---- terraform init (idempotent) -------------------------------------------
@@ -228,13 +230,7 @@ report="$(jq -n \
   }')"
 
 echo "$report" | jq '.' >"$LAST_FILE"
-hist_tmp="$(mktemp)"
-if [[ -s "$HIST_FILE" ]] && jq -e 'type == "array"' "$HIST_FILE" >/dev/null 2>&1; then
-  jq --argjson r "$report" '. + [$r]' "$HIST_FILE" >"$hist_tmp"
-else
-  echo "[$report]" | jq '.' >"$hist_tmp"
-fi
-mv "$hist_tmp" "$HIST_FILE"
+append_history "$HIST_FILE" "$report"
 
 # ---- Human summary --------------------------------------------------------
 echo "---- drift-check-azure ($ts) ----"

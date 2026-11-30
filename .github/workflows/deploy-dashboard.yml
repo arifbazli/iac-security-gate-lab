@@ -36,7 +36,7 @@ concurrency:
 
 permissions:
   contents: read
-  deployments: write
+  actions: read   # download artifacts from pipeline.yml runs
 
 jobs:
   publish:
@@ -45,12 +45,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # Pull the latest scan data from the most recent pipeline run so the
       # dashboard always shows current gate status even on a CSS-only push.
       - name: Download latest scan artifact (best-effort)
-        uses: dawidd6/action-download-artifact@v3
+        uses: dawidd6/action-download-artifact@bf251b5aa9c2f7eeb574a96ee720e24f801b7c11 # v6
         with:
           workflow: pipeline.yml
           name: scan-result
@@ -59,12 +59,11 @@ jobs:
         continue-on-error: true
 
       - name: Publish to Cloudflare Pages
-        uses: cloudflare/pages-action@v1
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3
+        env:
+          # Use a preview branch for manual non-production runs.
+          PAGES_BRANCH: ${{ github.event.inputs.environment == 'preview' && 'preview' || 'main' }}
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          projectName: shift-left-cloud-sandbox
-          directory: dashboard/public
-          gitHubToken: ${{ secrets.GITHUB_TOKEN }}
-          # Use preview deployments for manual workflow_dispatch non-production runs.
-          branch: ${{ github.event.inputs.environment == 'preview' && 'preview' || 'main' }}
+          command: pages deploy dashboard/public --project-name=shift-left-cloud-sandbox --branch=${{ env.PAGES_BRANCH }}

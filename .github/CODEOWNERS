@@ -13,7 +13,7 @@
 #   terraform/     → infra changes reviewed by security lead (covers both
 #                    modules/security/ and modules/azure-security/ already,
 #                    listed separately below for emphasis)
-#   scripts/scan.sh, toggle-fixture.sh, toggle-fixture-azure.sh → gate
+#   scripts/scan.sh, toggle-fixture*.sh, test-gate.sh, lib.sh → gate
 #                    integrity — requires review
 #   .github/       → workflow changes — prevents privilege escalation
 #   modules/security/, modules/azure-security/ → misconfig fixtures live
@@ -38,9 +38,12 @@
 /scripts/toggle-fixture-azure.sh      @arifbazli
 /scripts/deploy.sh                    @arifbazli
 /scripts/agent-loop.sh                @arifbazli
+/scripts/lib.sh                       @arifbazli
+/scripts/test-gate.sh                 @arifbazli
+/scripts/data-server.py               @arifbazli
 
-# AI triage (agent allowlist)
-/scripts/ai/                          @arifbazli
+# Rule-based remediation (auto-fix allowlist)
+/scripts/autofix/                     @arifbazli
 
 # Workflow definitions — prevent privilege escalation via workflow edits
 /.github/                             @arifbazli

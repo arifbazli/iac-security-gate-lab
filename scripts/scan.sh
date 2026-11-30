@@ -36,10 +36,13 @@
 # =============================================================================
 set -euo pipefail
 
+# shellcheck source=scripts/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
 # ---- Paths ------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-DASH_DATA="$ROOT_DIR/dashboard/public/data"
+DASH_DATA="${DASH_DATA:-$ROOT_DIR/dashboard/public/data}"
 
 mkdir -p "$DASH_DATA"
 
@@ -72,7 +75,7 @@ fi
 # normal.
 run_scan() {
   local tf_dir="$1" last_file="$2" hist_file="$3" label="$4"
-  local timestamp raw_json tfsec_exit record critical_count high_count gate hist_tmp
+  local timestamp raw_json tfsec_exit record critical_count high_count gate
 
   timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   raw_json="$(mktemp)"
@@ -149,13 +152,7 @@ run_scan() {
   # NOTE: history intentionally stores $record WITHOUT the gate field —
   # preserves this script's pre-existing behavior exactly (only *-last.json
   # ever had a gate field), not something this change alters.
-  hist_tmp="$(mktemp)"
-  if [[ -s "$hist_file" ]] && jq -e 'type == "array"' "$hist_file" >/dev/null 2>&1; then
-    jq --argjson r "$record" '. + [$r]' "$hist_file" >"$hist_tmp"
-  else
-    echo "[$record]" | jq '.' >"$hist_tmp"
-  fi
-  mv "$hist_tmp" "$hist_file"
+  append_history "$hist_file" "$record"
 
   {
     echo "---- tfsec scan: $label ($timestamp) ----"

@@ -151,9 +151,9 @@ resource "aws_ecs_task_definition" "main" {
   # SEC_INTENT: public ECR image so no credentials are needed in the sandbox.
   # Container only exposes port 80 inside the VPC; no public load balancer here.
   container_definitions = jsonencode([{
-    name      = "floci-app"
-    image     = "public.ecr.aws/nginx/nginx:latest"
-    essential = true
+    name         = "floci-app"
+    image        = "public.ecr.aws/nginx/nginx:latest"
+    essential    = true
     portMappings = [{ containerPort = 80, protocol = "tcp" }]
     logConfiguration = {
       logDriver = "awslogs"

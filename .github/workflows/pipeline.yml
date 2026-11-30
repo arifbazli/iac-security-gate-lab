@@ -1,342 +1,381 @@
 # =============================================================================
-# .github/workflows/pipeline.yml
+# .github/workflows/pipeline.yml — shift-left gate pipeline
 # =============================================================================
-# Shift-left gate pipeline for floci-stack.
-#
 # Job graph:
-#   scan ──► deploy-local ──► publish-dashboard
-#    └──► pr-comment  (PR events only)
+#   lint ─┐
+#   scan ─┼─► validate-and-grow ──► publish-dashboard
+#   gate-regression ┘     (scan) ──► pr-comment (PRs only)
+#   trivy (advisory, SARIF → GitHub code scanning)
 #
-# SEC_INTENT: scan is the single chokepoint. deploy-local and publish-dashboard
-# only run after scan exits 0. A HIGH or CRITICAL tfsec finding blocks all
-# downstream jobs and posts a failing status on the PR/commit.
+# SEC_INTENT: `scan` is the chokepoint — a HIGH/CRITICAL AWS finding, or any
+# Azure HIGH/CRITICAL other than the documented AVD-AZU-0013 fixture, fails
+# it and blocks everything downstream. `gate-regression` proves the gate
+# still blocks the fixtures, so a tool upgrade can't silently disable it.
 #
-# Runner environment notes:
-#   scan / deploy-local / publish-dashboard / pr-comment all run on
-#   GitHub-hosted ubuntu-latest — tfsec and Terraform are installed fresh
-#   each run (see their steps below), and Podman/podman-compose start an
-#   ephemeral floci-core for the duration of the job only.
-#   .github/workflows/auto-fix.yml is unaffected by this and still runs on
-#   the floci-self-hosted WSL2 runner (scripts/setup-runner.sh) — see
-#   CONTEXT.md for why that job keeps the self-hosted runner.
+# Supply chain: every action is pinned to a commit SHA (tag in the comment),
+# tfsec/trivy binaries are checksum-verified, Terraform providers are pinned
+# by the committed .terraform.lock.hcl. Dependabot keeps the pins current.
 # =============================================================================
 
 name: Shift-Left Security Pipeline
 
 on:
   push:
-    branches:
-      - main
-      - "feat/**"
+    branches: [main, "feat/**"]
   pull_request:
-    branches:
-      - main
-  # ── Scheduled auto-run ──────────────────────────────────────────
-  # Runs every 10 minutes so the live dashboard always has fresh data.
-  # SEC_INTENT: scheduled runs are gated by the same tfsec scan as push runs.
+    branches: [main]
+  # Hourly: enough to advance the growth queue one resource per run and keep
+  # the dashboard fresh, without burning ~4,300 runner jobs a month.
   schedule:
-    - cron: '*/10 * * * *'
-  # ── Manual trigger (UI button or API call) ──────────────────────
-  # Triggered by: gh workflow run pipeline.yml
-  # or:           data-server.py  /trigger  endpoint (via GitHub API)
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       reason:
-        description: 'Reason for manual trigger'
+        description: "Reason for manual trigger"
         required: false
-        default: 'manual'
+        default: "manual"
       grow:
-        description: 'Also run scripts/grow-stack.sh (single-target apply) even outside a scheduled run'
+        description: "Also run scripts/grow-stack.sh (single-target apply) outside a scheduled run"
         required: false
         type: boolean
         default: false
-  # ── API trigger from data-server ───────────────────────────────
-  # Triggered by POST /repos/{owner}/{repo}/dispatches with
-  # event_type: 'dashboard-refresh'
   repository_dispatch:
     types: [dashboard-refresh]
 
-# Scheduled/dispatch runs get their own concurrency slot so they don't cancel
-# push-triggered runs (and vice versa). PR runs are isolated per branch.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.event_name == 'repository_dispatch' && 'dispatch' || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'schedule' && github.event_name != 'repository_dispatch' }}
 
-# Minimal default permissions; jobs escalate only what they need.
 permissions:
   contents: read
 
+env:
+  TFSEC_VERSION: "1.28.5"
+  TFSEC_SHA256: "d3171e41cbe1248c5d922a8a996a68693b253bcc1e03dbe126ce890d965c769c"
+  TRIVY_VERSION: "0.76.2"
+  TRIVY_SHA256: "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf"
+  TERRAFORM_VERSION: "1.9.8"
+
 jobs:
   # ---------------------------------------------------------------------------
-  # JOB 1 — scan
-  # Runs tfsec against terraform/ and writes dashboard data.
-  # SEC_INTENT: tfsec 1.28.5 is installed fresh from a pinned release URL
-  # every run — ubuntu-latest gives no guarantee about a pre-installed
-  # version, so pin-and-verify happens in-job instead of trusting the host.
+  # lint — static checks on everything that isn't Terraform security policy
+  # ---------------------------------------------------------------------------
+  lint:
+    name: "lint + unit tests"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff terraform/
+
+      - name: shellcheck
+        run: shellcheck -S warning scripts/*.sh   # preinstalled on ubuntu-latest
+
+      - name: actionlint
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
+          ./actionlint -color
+
+      - name: ruff + pytest
+        run: |
+          pip install --quiet ruff==0.8.4 pytest==8.3.4
+          ruff check scripts/ tests/
+          pytest -q tests/
+
+  # ---------------------------------------------------------------------------
+  # scan — the tfsec gate (AWS gates scan.sh's exit code; Azure gated below)
   # ---------------------------------------------------------------------------
   scan:
     name: "tfsec gate"
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # SEC_INTENT: 1.28.10+ silently drops tfsec:ignore: directives, which
-      # would let the deliberate fixture (AVD-AWS-0057) slip through
-      # undetected. Pin the exact release binary, don't trust apt/the image.
-      - name: Install tfsec 1.28.5 (pinned)
+      # SEC_INTENT: 1.28.10+ silently drops tfsec:ignore directives, which
+      # changes what the gate sees. Pin the binary AND verify its checksum.
+      - name: Install tfsec (pinned + checksum-verified)
         run: |
-          curl -fsSL https://github.com/aquasecurity/tfsec/releases/download/v1.28.5/tfsec-linux-amd64 \
-            -o /usr/local/bin/tfsec
-          chmod +x /usr/local/bin/tfsec
-
-      # Hard-fail if the install above didn't produce exactly 1.28.5.
-      # SEC_INTENT: version drift silently changes rule coverage;
-      # the fixture depends on AVD-AWS-0057 being present in 1.28.5.
-      - name: Verify tfsec version
-        run: |
-          VERSION=$(tfsec --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
-          echo "Detected tfsec version: $VERSION"
-          if [[ "$VERSION" != "1.28.5" ]]; then
-            echo "::error::tfsec version mismatch: got '$VERSION', expected 1.28.5"
-            exit 1
-          fi
-          echo "tfsec $VERSION ✓"
+          curl -fsSL -o /tmp/tfsec "https://github.com/aquasecurity/tfsec/releases/download/v${TFSEC_VERSION}/tfsec-linux-amd64"
+          echo "${TFSEC_SHA256}  /tmp/tfsec" | sha256sum -c -
+          sudo install -m 0755 /tmp/tfsec /usr/local/bin/tfsec
 
       - name: Run security gate (scripts/scan.sh)
-        id: gate
         run: bash scripts/scan.sh
 
-      # Always upload the result so downstream jobs and pr-comment can read it,
-      # even if the gate fails (upload-artifact runs on failure too).
+      # SEC_INTENT: Azure used to be reported but never enforced. The only
+      # HIGH/CRITICAL allowed is the documented AVD-AZU-0013 demo fixture.
+      - name: Azure gate (fixture-aware)
+        run: |
+          unexpected="$(jq -r '[.findings[] | select((.severity=="HIGH" or .severity=="CRITICAL") and .rule_id!="AVD-AZU-0013")] | length' dashboard/public/data/tfsec-azure-last.json)"
+          jq -r '.findings[] | select(.severity=="HIGH" or .severity=="CRITICAL") | "  [\(.severity)] \(.rule_id) \(.resource)"' dashboard/public/data/tfsec-azure-last.json
+          if [[ "$unexpected" -gt 0 ]]; then
+            echo "::error::Azure has $unexpected HIGH/CRITICAL finding(s) besides the AVD-AZU-0013 fixture"
+            exit 1
+          fi
+
       - name: Upload scan result
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: scan-result
-          path: dashboard/public/data/tfsec-last.json
+          path: |
+            dashboard/public/data/tfsec-last.json
+            dashboard/public/data/tfsec-history.json
+            dashboard/public/data/tfsec-azure-last.json
+            dashboard/public/data/tfsec-azure-history.json
           retention-days: 30
 
   # ---------------------------------------------------------------------------
-  # JOB 2 — deploy-local
-  # Runs terraform apply against LocalStack (rootless Podman) on the
-  # self-hosted runner. Only fires on push to main, never on PRs.
-  # SEC_INTENT: PRs must never mutate local infra state; the gate on
-  #   github.event_name == 'push' enforces that boundary.
+  # gate-regression — prove the gate still blocks both fixtures
   # ---------------------------------------------------------------------------
-  deploy-local:
-    name: "terraform apply (LocalStack)"
+  gate-regression:
+    name: "gate regression (fixtures ON must fail)"
     runs-on: ubuntu-latest
-    needs: scan
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install tfsec (pinned + checksum-verified)
+        run: |
+          curl -fsSL -o /tmp/tfsec "https://github.com/aquasecurity/tfsec/releases/download/v${TFSEC_VERSION}/tfsec-linux-amd64"
+          echo "${TFSEC_SHA256}  /tmp/tfsec" | sha256sum -c -
+          sudo install -m 0755 /tmp/tfsec /usr/local/bin/tfsec
+
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: scripts/test-gate.sh
+        run: bash scripts/test-gate.sh
+
+  # ---------------------------------------------------------------------------
+  # trivy — advisory scan with tfsec's maintained successor. Results go to
+  # GitHub code scanning; it never blocks (the tfsec gate stays authoritative
+  # until the migration is complete — see CONTEXT.md).
+  # ---------------------------------------------------------------------------
+  trivy:
+    name: "trivy config (advisory)"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install trivy (pinned + checksum-verified)
+        run: |
+          tgz="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSL -o "/tmp/$tgz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$tgz"
+          echo "${TRIVY_SHA256}  /tmp/$tgz" | sha256sum -c -
+          tar -xzf "/tmp/$tgz" -C /tmp trivy
+          sudo install -m 0755 /tmp/trivy /usr/local/bin/trivy
+
+      - name: trivy config → SARIF
+        run: trivy config --quiet --format sarif --output trivy.sarif terraform/
+
+      - name: Upload SARIF
+        # Fork PRs get a read-only token; don't fail the job for that.
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
+        with:
+          sarif_file: trivy.sarif
+          category: trivy-config
+
+  # ---------------------------------------------------------------------------
+  # validate-and-grow — terraform validate always; on schedule (or opt-in
+  # dispatch) also grow the stack by one resource against an ephemeral
+  # floci-core. Never runs on PRs.
+  # ---------------------------------------------------------------------------
+  validate-and-grow:
+    name: "terraform validate + growth (floci-core)"
+    runs-on: ubuntu-latest
+    needs: [scan, gate-regression, lint]
     if: >
       github.event_name == 'push' && github.ref == 'refs/heads/main' ||
       github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
       github.event_name == 'repository_dispatch'
-
     env:
-      # LocalStack dummy credentials — not real AWS.
+      # floci dummy credentials — not real AWS (providers.tf also refuses any
+      # account other than 000000000000).
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
       AWS_DEFAULT_REGION: us-east-1
       FLOCI_ENDPOINT: http://localhost:4566
+      GROW: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.grow) }}
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # SEC_INTENT: completion fast-path — once growth-last.json (committed
-      # via sync-dashboard.sh, not cached) shows status:"complete", skip the
-      # growth machinery entirely rather than re-running it at full cost
-      # every tick forever. Defaults to skip=false (never silently skip real
-      # work) when the file doesn't exist yet — e.g. a fresh checkout before
-      # any growth run has ever committed data back.
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Download scan result
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: scan-result
+          path: dashboard/public/data/
+
+      - name: terraform validate (AWS + Azure)
+        run: |
+          for root in terraform terraform/azure; do
+            terraform -chdir="$root" init -backend=false -input=false -no-color >/dev/null
+            terraform -chdir="$root" validate -no-color
+          done
+
+      # State AND growth-last.json travel together in the cache, so the
+      # "growth complete" fast-path below actually has a file to read.
+      - name: Restore growth state
+        if: env.GROW == 'true'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            terraform/terraform.tfstate
+            dashboard/public/data/growth-last.json
+            dashboard/public/data/growth-history.json
+          key: growth-state-${{ github.run_id }}
+          restore-keys: growth-state-
+
       - name: Check growth status
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.grow == true)
+        if: env.GROW == 'true'
         id: growth_check
         run: |
-          if [[ -f dashboard/public/data/growth-last.json ]] && \
-             [[ "$(jq -r '.status' dashboard/public/data/growth-last.json)" == "complete" ]]; then
+          f=dashboard/public/data/growth-last.json
+          if [[ -f "$f" ]] && [[ "$(jq -r '.status' "$f")" == "complete" ]]; then
+            echo "Growth queue already complete — skipping floci start and apply."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # SEC_INTENT: deploy-local's terraform validate step needs a real
-      # terraform binary — ubuntu-latest doesn't ship one. Pinned to the
-      # version documented for local dev (README/SKILL.md) to keep both
-      # environments consistent.
-      - name: Install Terraform 1.9.8
-        uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: "1.9.8"
-
-      # ubuntu-latest ships without a dedicated Podman toolchain path the
-      # way the old WSL2 self-hosted runner did — install fresh every run.
-      # NOTE: Ubuntu 24.04's apt repo currently ships podman 4.9.x here, not
-      # the 5.x documented for local WSL2 dev — see CONTEXT.md for the
-      # version-skew note. Nothing in scripts/ hard-checks Podman's version.
       - name: Install Podman + podman-compose
+        if: env.GROW == 'true' && steps.growth_check.outputs.skip != 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y podman podman-compose
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq podman podman-compose
           podman --version
-          podman-compose --version
 
-      # network_mode: host in podman-compose.yml was originally a WSL2/
-      # netavark workaround (see podman-compose.yml comments). It's still
-      # the simplest Podman networking mode and works unchanged here.
+      # Only floci-core: CI never starts floci-az (it needs the Podman socket).
       - name: Start floci-core
+        if: env.GROW == 'true' && steps.growth_check.outputs.skip != 'true'
         run: |
-          podman-compose -f podman-compose.yml up -d
-          echo "Waiting for floci-core at $FLOCI_ENDPOINT ..."
+          podman-compose -f podman-compose.yml up -d floci-core
           for i in $(seq 1 30); do
-            if curl -sf -m 3 -o /dev/null "$FLOCI_ENDPOINT/health" 2>/dev/null \
-               || curl -sf -m 3 -o /dev/null "$FLOCI_ENDPOINT/" 2>/dev/null; then
-              echo "floci-core is up (attempt $i)."
-              break
+            if curl -sf -m 3 -o /dev/null "$FLOCI_ENDPOINT/health" || curl -sf -m 3 -o /dev/null "$FLOCI_ENDPOINT/"; then
+              echo "floci-core is up (attempt $i)"; exit 0
             fi
-            echo "  attempt $i/30 — waiting 2s ..."
             sleep 2
           done
-          podman ps --format '{{.Names}}'
+          echo "::error::floci-core did not become healthy"; exit 1
 
-      - name: Download scan result
-        uses: actions/download-artifact@v4
-        with:
-          name: scan-result
-          path: dashboard/public/data/
-
-      - name: Apply (scripts/deploy.sh)
-        run: |
-          # SEC_INTENT: CI runs terraform validate + plan dry-check only.
-          # Full apply runs locally where floci-core is stable.
-          # terraform validate: zero network calls, catches all HCL/type/wiring
-          # errors. This is the correct shift-left CI check alongside tfsec.
-          cd terraform
-          terraform init -no-color -input=false
-          terraform validate -no-color
-          echo "terraform validate: PASS ✓"
-
-      # SEC_INTENT: growth is a separate, narrower automation from the
-      # validate-only step above — see CONTEXT.md "Growth loop". Gated to
-      # schedule by default; grow: true on workflow_dispatch is an explicit
-      # opt-in for manual testing, never implicit on push/PR.
-      - name: Restore terraform state (growth)
-        if: (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.grow == true)) && steps.growth_check.outputs.skip != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: terraform/terraform.tfstate
-          key: growth-state-${{ github.run_id }}
-          restore-keys: growth-state-
-
+      # GROW_REHYDRATE=1: the emulator is empty every run, so re-create what
+      # cached state says exists before adding the next resource.
       - name: Grow stack (scripts/grow-stack.sh)
-        if: (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.grow == true)) && steps.growth_check.outputs.skip != 'true'
+        if: env.GROW == 'true' && steps.growth_check.outputs.skip != 'true'
+        env:
+          GROW_REHYDRATE: "1"
         run: bash scripts/grow-stack.sh
 
-      - name: Save terraform state (growth)
-        if: (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.grow == true)) && steps.growth_check.outputs.skip != 'true' && always()
-        uses: actions/cache/save@v4
+      - name: Save growth state
+        if: always() && env.GROW == 'true' && steps.growth_check.outputs.skip != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: terraform/terraform.tfstate
+          path: |
+            terraform/terraform.tfstate
+            dashboard/public/data/growth-last.json
+            dashboard/public/data/growth-history.json
           key: growth-state-${{ github.run_id }}
 
-      # Upload ALL data files so publish-dashboard can serve fresh data on Pages.
       - name: Upload all dashboard data
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dashboard-data
           path: dashboard/public/data/
           retention-days: 7
 
-      # SEC_INTENT: explicit teardown so a stopped/orphaned floci-core
-      # container never lingers past this ephemeral job.
       - name: Stop floci-core
         if: always()
-        run: podman-compose -f podman-compose.yml down
+        run: |
+          if command -v podman-compose >/dev/null; then
+            podman-compose -f podman-compose.yml down || true
+          fi
 
   # ---------------------------------------------------------------------------
-  # JOB 3 — publish-dashboard
-  # Pushes dashboard/public/ to Cloudflare Pages.
-  # Uses a GitHub-hosted runner — the Cloudflare action needs internet egress
-  # and has no dependency on the local LocalStack stack.
-  # SEC_INTENT: CLOUDFLARE_API_TOKEN scoped to Pages only (least-privilege).
+  # publish-dashboard — static JSON + HTML to Cloudflare Pages
+  # SEC_INTENT: CLOUDFLARE_API_TOKEN is scoped to Pages only.
   # ---------------------------------------------------------------------------
   publish-dashboard:
     name: "publish to Cloudflare Pages"
     runs-on: ubuntu-latest
-    needs: deploy-local
-    # SEC_INTENT: !cancelled() (not the bare default) -- publish even if
-    # deploy-local failed partway, e.g. a stuck growth target. deploy-
-    # local's "Upload all dashboard data" step already runs on always()
-    # and still produces fresh scan/verify/drift/agent-loop data even when
-    # grow-stack.sh fails. A stuck queue should never again silently stop
-    # the live dashboard from getting everything else it CAN publish.
-    # Never publish after an explicit cancellation, though.
+    needs: validate-and-grow
+    # Publish even if growth failed partway (data is still uploaded on
+    # always()), but never after an explicit cancellation.
     if: >
-      !cancelled() && (
+      !cancelled() && needs.validate-and-grow.result != 'skipped' && (
         github.event_name == 'push' && github.ref == 'refs/heads/main' ||
         github.event_name == 'schedule' ||
         github.event_name == 'workflow_dispatch' ||
         github.event_name == 'repository_dispatch'
       )
-
     permissions:
       contents: read
-      deployments: write   # required by pages-action to create a deployment
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Download all dashboard data
-        uses: actions/download-artifact@v4
+      - name: Download dashboard data
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: dashboard-data
           path: dashboard/public/data/
         continue-on-error: true
 
-      # Fallback: at minimum grab the scan result
       - name: Download scan result (fallback)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: scan-result
           path: dashboard/public/data/
         continue-on-error: true
 
       - name: Show data files being deployed
-        run: |
-          echo "=== dashboard/public/data/ ==="
-          ls -lh dashboard/public/data/ 2>/dev/null || echo "(empty)"
+        run: ls -lh dashboard/public/data/
 
       - name: Publish to Cloudflare Pages
-        uses: cloudflare/pages-action@v1
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          projectName: shift-left-cloud-sandbox
-          directory: dashboard/public
-          gitHubToken: ${{ secrets.GITHUB_TOKEN }}
+          command: pages deploy dashboard/public --project-name=shift-left-cloud-sandbox --branch=main
 
   # ---------------------------------------------------------------------------
-  # JOB 4 — pr-comment
-  # Posts a markdown gate summary as a PR comment.
-  # Only runs on pull_request events.
+  # pr-comment — markdown gate summary on PRs
   # ---------------------------------------------------------------------------
   pr-comment:
     name: "post gate summary"
     runs-on: ubuntu-latest
     needs: scan
-    if: always() && github.event_name == 'pull_request'
-
+    # Fork PRs get a read-only token and can't comment; skip them.
+    if: >
+      always() && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       pull-requests: write
-
     steps:
       - name: Download scan result
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: scan-result
           path: /tmp/scan/
@@ -345,58 +384,37 @@ jobs:
       - name: Build comment body
         id: body
         run: |
-          RESULT_FILE="/tmp/scan/tfsec-last.json"
-          if [[ ! -f "$RESULT_FILE" ]]; then
-            echo "body=⚠️ Scan artifact not found — gate may have failed before writing output." >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          python3 - "$RESULT_FILE" << 'PYEOF'
-          import sys, json, os
+          python3 - << 'PYEOF'
+          import json, os
 
-          with open(sys.argv[1]) as f:
-              d = json.load(f)
+          def section(path, title):
+              if not os.path.exists(path):
+                  return [f"### {title}", "⚠️ Scan artifact not found — gate may have failed before writing output."]
+              d = json.load(open(path))
+              gate, c = d.get("gate", "UNKNOWN"), d.get("counts", {})
+              icon = "✅" if gate == "PASS" else "❌"
+              lines = [
+                  f"### {icon} {title}: **{gate}**", "",
+                  "| 🔴 CRITICAL | 🟠 HIGH | 🟡 MEDIUM | 🔵 LOW |",
+                  "|---|---|---|---|",
+                  f"| {c.get('critical',0)} | {c.get('high',0)} | {c.get('medium',0)} | {c.get('low',0)} |",
+              ]
+              blocking = [r for r in d.get("findings", []) if r.get("severity", "").upper() in ("HIGH", "CRITICAL")]
+              if blocking:
+                  lines += ["", "| Severity | Rule | Resource | Description |", "|---|---|---|---|"]
+                  for r in blocking[:10]:
+                      desc = r.get("description", "")[:80].replace("|", "\\|")
+                      lines.append(f"| {r['severity']} | `{r.get('rule_id','')}` | `{r.get('resource','')}` | {desc} |")
+              return lines
 
-          gate   = d.get("gate", "UNKNOWN")
-          ts     = d.get("timestamp", "—")
-          ver    = d.get("tfsec_version", "—")
-          counts = d.get("counts", {})
-          crit   = counts.get("critical", 0)
-          high   = counts.get("high", 0)
-          med    = counts.get("medium", 0)
-          low    = counts.get("low", 0)
-
-          icon = "✅" if gate == "PASS" else "❌"
-          lines = [
-              f"## {icon} tfsec Gate: **{gate}**",
-              "",
-              "| Severity | Count |",
-              "|----------|-------|",
-              f"| 🔴 CRITICAL | {crit} |",
-              f"| 🟠 HIGH     | {high} |",
-              f"| 🟡 MEDIUM   | {med}  |",
-              f"| 🔵 LOW      | {low}  |",
-              "",
-              f"tfsec `{ver}` · `{ts}`",
-          ]
-
-          findings = d.get("findings", [])
-          blocking = [r for r in findings if r.get("severity","").upper() in ("HIGH","CRITICAL")]
-          if blocking:
-              lines.append("")
-              lines.append("### Blocking findings")
-              lines.append("| Severity | Rule | Resource | Description |")
-              lines.append("|----------|------|----------|-------------|")
-              for r in blocking[:10]:
-                  lines.append(f"| {r['severity']} | `{r.get('rule_id','')}` | `{r.get('resource','')}` | {r.get('description','')[:80]} |")
-
-          body = "\n".join(lines)
-          delim = "EOF_BODY"
+          body = ["## tfsec gate"] + section("/tmp/scan/tfsec-last.json", "AWS") + [""] \
+               + section("/tmp/scan/tfsec-azure-last.json", "Azure (AVD-AZU-0013 is the demo fixture)")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"body<<{delim}\n{body}\n{delim}\n")
+              out.write("body<<EOF_BODY\n" + "\n".join(body) + "\nEOF_BODY\n")
           PYEOF
 
       - name: Post or update PR comment
-        uses: peter-evans/create-or-update-comment@v3
+        uses: peter-evans/create-or-update-comment@71345be0265236311c031f5c7866368bd1eff043 # v4
         with:
           issue-number: ${{ github.event.pull_request.number }}
           body: ${{ steps.body.outputs.body }}

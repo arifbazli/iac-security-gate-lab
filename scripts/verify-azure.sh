@@ -56,6 +56,9 @@
 # =============================================================================
 set -uo pipefail
 
+# shellcheck source=scripts/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TF_DIR="$ROOT_DIR/terraform/azure"
@@ -278,13 +281,7 @@ report="$(jq -n \
   }')"
 
 echo "$report" | jq '.' >"$LAST_FILE"
-hist_tmp="$(mktemp)"
-if [[ -s "$HIST_FILE" ]] && jq -e 'type == "array"' "$HIST_FILE" >/dev/null 2>&1; then
-  jq --argjson r "$report" '. + [$r]' "$HIST_FILE" >"$hist_tmp"
-else
-  echo "[$report]" | jq '.' >"$hist_tmp"
-fi
-mv "$hist_tmp" "$HIST_FILE"
+append_history "$HIST_FILE" "$report"
 
 # ---- Human summary ----------------------------------------------------------
 echo "---- verify-azure ($ts) ----"

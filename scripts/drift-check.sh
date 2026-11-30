@@ -21,6 +21,9 @@
 # =============================================================================
 set -euo pipefail
 
+# shellcheck source=scripts/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TF_DIR="$ROOT_DIR/terraform"
@@ -39,7 +42,6 @@ AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
 export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION
 # (only TF_VAR_localstack_endpoint below is read by providers.tf's
 #  endpoints{} block — see deploy.sh for the full explanation)
-export TF_VAR_localstack_enabled=true
 export TF_VAR_localstack_endpoint="$FLOCI_ENDPOINT"
 
 if ! curl -sf -m 3 -o /dev/null "$FLOCI_ENDPOINT/health" 2>/dev/null \
@@ -149,13 +151,7 @@ report="$(jq -n \
 echo "$report" | jq '.' >"$LAST_FILE"
 
 # Append to history
-hist_tmp="$(mktemp)"
-if [[ -s "$HIST_FILE" ]] && jq -e 'type == "array"' "$HIST_FILE" >/dev/null 2>&1; then
-  jq --argjson r "$report" '. + [$r]' "$HIST_FILE" >"$hist_tmp"
-else
-  echo "[$report]" | jq '.' >"$hist_tmp"
-fi
-mv "$hist_tmp" "$HIST_FILE"
+append_history "$HIST_FILE" "$report"
 
 # ---- Human summary --------------------------------------------------------
 echo "---- drift-check ($ts) ----"

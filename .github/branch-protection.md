@@ -14,8 +14,13 @@
 
 | Check name                        | Required |
 |-----------------------------------|----------|
-| `tfsec gate`                      | ✅ Yes   |
-| `terraform apply (LocalStack)`    | ✅ Yes   |
+| `tfsec gate`                              | ✅ Yes   |
+| `gate regression (fixtures ON must fail)` | ✅ Yes   |
+| `lint + unit tests`                       | ✅ Yes   |
+| `trivy config (advisory)`                 | ❌ No (advisory) |
+
+> `terraform validate + growth (floci-core)` only runs on `main`/schedule,
+> never on PRs — do **not** mark it required or every PR will hang.
 
 ### Pull request rules
 
@@ -62,7 +67,7 @@ tar xzf actions-runner-linux-x64.tar.gz
 
 # Configure (Settings → Actions → Runners → New self-hosted runner):
 ./config.sh \
-  --url https://github.com/arifbazli/shift-left-cloud-sandbox \
+  --url https://github.com/arifbazli/iac-security-gate-lab \
   --token <TOKEN> \
   --labels floci-self-hosted \
   --name  floci-wsl-runner \

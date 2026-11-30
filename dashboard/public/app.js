@@ -864,6 +864,27 @@ function startPolling() {
   if (_modeEl) { _modeEl.textContent = 'POLLING'; _modeEl.classList.remove('live'); }
 }
 
+// ── Authenticated actions against the local data-server ─────
+// State-changing endpoints are POST-only and need a per-process token
+// (X-Floci-Token) that data-server.py only hands to allowed origins.
+let _actionToken = null;
+async function serverAction(path, retried = false) {
+  if (!_actionToken) {
+    const s = await fetch(`${DATA_SERVER}/session`);
+    if (!s.ok) throw new Error(`session HTTP ${s.status}`);
+    _actionToken = (await s.json()).token;
+  }
+  let r = await fetch(`${DATA_SERVER}${path}`, {
+    method: 'POST',
+    headers: { 'X-Floci-Token': _actionToken },
+  });
+  if (r.status === 401 && !retried) { // server restarted → token rotated
+    _actionToken = null;
+    return serverAction(path, true);
+  }
+  return r;
+}
+
 // ── Pipeline trigger button ─────────────────────────────────
 const pipelineBtn = $('pipeline-trigger-btn');
 if (pipelineBtn) {
@@ -871,7 +892,7 @@ if (pipelineBtn) {
     pipelineBtn.disabled = true;
     pipelineBtn.textContent = '\u23f3 triggering\u2026';
     try {
-      const r = await fetch(`${DATA_SERVER}/trigger`);
+      const r = await serverAction('/trigger');
       const j = await r.json();
       if (j.triggered) {
         pipelineBtn.textContent = '\u2713 triggered';
@@ -902,7 +923,7 @@ document.querySelectorAll('[data-run]').forEach(btn => {
     const name = btn.dataset.run;
     if (!name) return;
     try {
-      const r = await fetch(`${DATA_SERVER}/run/${name}`);
+      const r = await serverAction(`/run/${encodeURIComponent(name)}`);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
       if (j.already_running) {
