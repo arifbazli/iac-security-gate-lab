@@ -1,111 +1,88 @@
-# iac-security-gate-lab — Shift-Left IaC Security Sandbox
+# iac-security-gate-lab
 
-[![Shift-Left Security Pipeline](https://github.com/arifbazli/iac-security-gate-lab/actions/workflows/pipeline.yml/badge.svg)](https://github.com/arifbazli/iac-security-gate-lab/actions/workflows/pipeline.yml)
+[![Pipeline](https://github.com/arifbazli/iac-security-gate-lab/actions/workflows/pipeline.yml/badge.svg)](https://github.com/arifbazli/iac-security-gate-lab/actions/workflows/pipeline.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Dashboard](https://img.shields.io/badge/dashboard-live-00d4aa)](https://shift-left-cloud-sandbox.pages.dev)
 
-A local, zero-cost sandbox for practising **shift-left IaC security** on AWS
-and Azure. Terraform is scanned by a pinned **tfsec** gate before anything is
-applied. It is applied only to local [floci.io](https://floci.io) emulators
-(**floci-core** for AWS, **floci-az** for Azure). Each cloud carries one
-deliberate misconfiguration so you can watch the gate block it.
-
-**Nothing here can touch a real cloud account.** Provider endpoints are
-hard-wired to loopback, the endpoint variables reject non-loopback values,
-and the AWS provider only accepts floci's fake account `000000000000`.
-
-**Live dashboard:** https://shift-left-cloud-sandbox.pages.dev
-(the Cloudflare Pages project keeps its original name so this URL stays stable)
+A **shift-left IaC security lab** for AWS and Azure. Terraform must pass a
+**tfsec gate** before it is applied. It is only ever applied to local
+[floci](https://floci.io) emulators, so it costs nothing and never touches a
+real cloud.
 
 ## How it works
 
-```
-terraform/ ──► tfsec gate ──► PASS ──► terraform apply ──► floci emulator
-                  │                         │
-                  └─ FAIL: blocked          └─► verify · drift-check · bounded agent loop
-                                                        │
-                                   dashboard JSON ◄─────┘──► Cloudflare Pages
+```mermaid
+flowchart LR
+    dev(["👩‍💻 push / PR"])
+
+    subgraph ci["⚙️ GitHub Actions"]
+        direction LR
+        checks["🧹 lint + tests<br/>🧪 regression<br/>🔎 Trivy"]
+        gate{{"🛡️ tfsec gate"}}
+        checks --> gate
+    end
+
+    blocked(["⛔ blocked"])
+
+    subgraph local["💻 Local sandbox · loopback only"]
+        direction LR
+        tf["🏗️ terraform<br/>apply"]
+        aws[("☁️ floci-core<br/>AWS")]
+        az[("☁️ floci-az<br/>Azure")]
+        loop["🔁 verify<br/>drift · agent"]
+        tf --> aws & az --> loop
+    end
+
+    dash[("📊 Dashboard")]
+
+    dev --> checks
+    gate -- "HIGH / CRITICAL" --> blocked
+    gate -- "PASS" --> tf
+    loop -. "JSON" .-> dash
+
+    classDef neutral fill:#334155,stroke:#64748b,color:#f8fafc
+    classDef gateS   fill:#7c3aed,stroke:#a78bfa,color:#fff
+    classDef bad     fill:#dc2626,stroke:#fca5a5,color:#fff
+    classDef good    fill:#0d9488,stroke:#5eead4,color:#fff
+    classDef cloud   fill:#2563eb,stroke:#93c5fd,color:#fff
+    class dev,checks neutral
+    class gate gateS
+    class blocked bad
+    class tf,loop good
+    class aws,az,dash cloud
+    style ci    fill:transparent,stroke:#a78bfa,stroke-width:2px,stroke-dasharray:6 4,color:#8b5cf6
+    style local fill:transparent,stroke:#5eead4,stroke-width:2px,stroke-dasharray:6 4,color:#14b8a6
+    linkStyle default stroke:#94a3b8,stroke-width:2px
 ```
 
-| Fixture | Cloud | Rule | Toggle |
-|---|---|---|---|
-| `Action:"*"`/`Resource:"*"` IAM policy | AWS | AVD-AWS-0057 (HIGH) | `scripts/toggle-fixture.sh on\|off` |
-| Key Vault without `network_acls` | Azure | AVD-AZU-0013 (CRITICAL) | `scripts/toggle-fixture.sh --cloud azure on\|off` |
+Each cloud has **one deliberate misconfiguration** so the gate has something real to block:
+
+| Cloud | Fixture | Rule |
+|---|---|---|
+| AWS | IAM policy `Action:"*"` / `Resource:"*"` | `AVD-AWS-0057` · HIGH |
+| Azure | Key Vault without `network_acls` | `AVD-AZU-0013` · CRITICAL |
 
 ## Quick start
 
 ```bash
-git clone https://github.com/arifbazli/iac-security-gate-lab.git
-cd iac-security-gate-lab
-./scripts/start-floci-az.sh                  # floci-core (:4566) + floci-az (:4577)
-./scripts/scan.sh                            # tfsec gate (AWS + Azure)
-./scripts/toggle-fixture.sh status           # is the AWS demo misconfig on?
-./scripts/deploy.sh                          # AWS apply — refuses unless the gate passed
-./scripts/test-gate.sh                       # prove: fixture ON ⇒ FAIL, OFF ⇒ PASS
+git clone https://github.com/arifbazli/iac-security-gate-lab.git && cd iac-security-gate-lab
+./scripts/start-floci-az.sh          # start both emulators
+./scripts/scan.sh                    # run the gate
+./scripts/toggle-fixture.sh off      # remove the AWS misconfig → gate passes
+./scripts/deploy.sh                  # apply to floci (refuses unless the gate passed)
+./scripts/test-gate.sh               # prove the gate still blocks both fixtures
 ```
 
-**Prerequisites:** `podman` 5.x · `podman-compose` · `terraform` 1.9.8 ·
-`tfsec` **1.28.5** (pinned — [why](SKILL.md#tool-pins)) · `jq` · `python3` 3.10+ ·
-WSL2/Linux. CI installs its own toolchain.
+**Requires:** podman 5 · terraform 1.9.8 · tfsec **1.28.5** ([why pinned](SKILL.md#tool-pins)) · jq · python 3.10+
 
-## What each cloud can do
+## Safety by design
 
-| Cloud | scan | deploy | verify | drift | agent-loop | growth-loop |
-|---|---|---|---|---|---|---|
-| AWS | ✓ | ✓ (local) | ✓ | ✓ | ✓ | ✓ (CI, hourly) |
-| Azure | ✓ | N/A | partial | partial | partial | partial (local) |
+- **No real cloud:** provider endpoints are fixed to loopback, and the AWS provider only accepts account `000000000000`.
+- **Supply chain:** actions are SHA-pinned, binaries are checksum-verified, images are digest-pinned, providers are locked, and Dependabot keeps all of these current.
+- **Bounded automation:** auto-fix only edits MEDIUM/LOW findings, never touches fixtures, and only runs when a maintainer applies the label.
 
-Azure's gaps are confirmed, permanent floci-az limitations. See
-[CONTEXT.md § Known floci-az limitations](CONTEXT.md#known-floci-az-limitations).
+## Learn more
 
-## CI pipeline
+[CONTEXT.md](CONTEXT.md): architecture and emulator gaps · [SKILL.md](SKILL.md): agent and operator guide · [CHANGELOG.md](CHANGELOG.md)
 
-| Job | What it does |
-|---|---|
-| `lint` | `terraform fmt`, shellcheck, actionlint, ruff, pytest |
-| `scan` | tfsec gate. Any AWS HIGH/CRITICAL fails it, and so does any Azure HIGH/CRITICAL other than the fixture |
-| `gate-regression` | Turns both fixtures on and asserts the gate fails, then off and asserts it passes |
-| `trivy` | Advisory `trivy config` scan → GitHub code scanning (migration path off tfsec) |
-| `validate-and-grow` | `terraform validate`; hourly, it also applies one more resource from `growth-queue.yaml` to an ephemeral floci-core |
-| `publish-dashboard` | Static JSON + HTML to Cloudflare Pages |
-| `pr-comment` | Gate summary for both clouds on same-repo PRs |
-
-All actions are pinned to commit SHAs, and the tfsec/Trivy binaries are
-checksum-verified. Provider versions are locked by the committed
-`.terraform.lock.hcl`, and Dependabot keeps all of these up to date.
-
-**Secrets:** `CLOUDFLARE_API_TOKEN` (Pages-scoped) and `CLOUDFLARE_ACCOUNT_ID`.
-`auto-fix.yml` needs the self-hosted runner `floci-self-hosted`. It runs
-only when a maintainer labels a same-repo PR `auto-fix`. See
-[`.github/branch-protection.md`](.github/branch-protection.md).
-
-## Local live mode
-
-```bash
-python3 scripts/data-server.py               # http://127.0.0.1:7788
-wrangler pages dev dashboard/public          # http://localhost:8788
-```
-
-The dashboard switches to 1-second live updates over SSE. The run buttons call
-`POST /run/<script>`, which needs an allowed `Origin` and a per-process token.
-Other websites cannot trigger scripts on your machine.
-
-## Repo layout
-
-| Path | Purpose |
-|---|---|
-| `terraform/` | AWS root, 7 modules (network/storage/security/compute/messaging/data/api) |
-| `terraform/azure/` | Azure root, 4 modules, separate state and provider |
-| `scripts/` | Automation. See [SKILL.md](SKILL.md) for the task → script map |
-| `scripts/autofix/` | Rule-based MEDIUM/LOW remediation used by `auto-fix.yml` |
-| `tests/` | pytest suite (data-server access control, remediation) |
-| `dashboard/public/` | Static Cloudflare Pages dashboard (`/aws`, `/azure`) |
-
-## Docs
-
-- [CONTEXT.md](CONTEXT.md): architecture, design decisions and every confirmed emulator gap
-- [SKILL.md](SKILL.md): operating guide for AI agents
-- [CHANGELOG.md](CHANGELOG.md): history
-
-## License
-
-[MIT](LICENSE)
+MIT © Arif Bazli
