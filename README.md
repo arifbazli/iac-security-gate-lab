@@ -11,35 +11,9 @@ real cloud.
 
 ## How it works
 
-```mermaid
-%%{init: {"flowchart": {"nodeSpacing": 25, "rankSpacing": 35, "padding": 10, "wrappingWidth": 300}, "themeVariables": {"fontSize": "16px"}}}%%
-flowchart LR
-    checks(["👩‍💻 Push / PR<br/>🧹 Lint · 🧪 Tests · 🔎 Trivy"])
-    gate{{"🛡️ tfsec gate"}}
-    blocked(["⛔ Blocked"])
-    tf["🏗️ terraform<br/>apply"]
-    aws[("☁️ AWS")]
-    az[("☁️ Azure")]
-    dash[("📊 Live<br/>dashboard")]
-
-    checks --> gate
-    gate -- "HIGH" --> blocked
-    gate -- "PASS" --> tf
-    tf --> aws & az
-    aws & az -.-> dash
-
-    classDef neutral fill:#334155,stroke:#64748b,color:#f8fafc
-    classDef gateS   fill:#7c3aed,stroke:#a78bfa,color:#fff
-    classDef bad     fill:#dc2626,stroke:#fca5a5,color:#fff
-    classDef good    fill:#0d9488,stroke:#5eead4,color:#fff
-    classDef cloud   fill:#2563eb,stroke:#93c5fd,color:#fff
-    class checks neutral
-    class gate gateS
-    class blocked bad
-    class tf good
-    class aws,az,dash cloud
-    linkStyle default stroke:#94a3b8,stroke-width:2px
-```
+<p align="center">
+  <img src="docs/diagrams/pipeline-overview.svg" alt="Push/PR → tfsec gate → blocked on HIGH/CRITICAL, or terraform apply to AWS and Azure floci emulators → live dashboard" width="100%">
+</p>
 
 Each cloud has **one deliberate misconfiguration** so the gate has something real to block:
 
