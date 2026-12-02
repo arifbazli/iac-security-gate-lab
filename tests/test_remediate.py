@@ -142,7 +142,7 @@ def test_fixes_produce_valid_terraform(tmp_path):
     (tmp_path / "main.tf").write_text(content)
     shutil.copy(ROOT / "terraform" / ".terraform.lock.hcl", tmp_path)
     (tmp_path / "providers.tf").write_text(
-        'terraform {\n  required_providers {\n    aws = { source = "hashicorp/aws", version = "~> 5.0" }\n  }\n}\n')
+        'terraform {\n  required_providers {\n    aws = { source = "hashicorp/aws" }\n  }\n}\n')
     subprocess.run(["terraform", "init", "-backend=false", "-input=false"], cwd=tmp_path, check=True, capture_output=True)
     res = subprocess.run(["terraform", "validate", "-no-color"], cwd=tmp_path, capture_output=True, text=True)
     assert res.returncode == 0, res.stdout + res.stderr
