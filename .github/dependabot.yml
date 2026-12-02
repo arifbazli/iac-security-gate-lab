@@ -11,6 +11,10 @@ updates:
   - package-ecosystem: terraform
     directories: ["/terraform", "/terraform/azure"]
     schedule: { interval: weekly }
+    ignore:
+      # azurerm 5.x breaks the schema (see closed PR #22); upgrade by hand.
+      - dependency-name: "hashicorp/azurerm"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: docker-compose
     directory: /
