@@ -12,32 +12,23 @@ real cloud.
 ## How it works
 
 ```mermaid
-flowchart LR
-    dev(["👩‍💻 push / PR"])
+%%{init: {"flowchart": {"nodeSpacing": 40, "rankSpacing": 50, "padding": 16, "wrappingWidth": 400}, "themeVariables": {"fontSize": "20px"}}}%%
+flowchart TD
+    dev(["👩‍💻 Push / Pull Request"])
+    checks["🧹 Lint · 🧪 Tests · 🔎 Trivy"]
+    gate{{"🛡️ tfsec security gate"}}
+    blocked(["⛔ Blocked"])
+    tf["🏗️ terraform apply"]
+    aws[("☁️ AWS · floci")]
+    az[("☁️ Azure · floci-az")]
+    loop["🔁 Verify · drift · agent"]
+    dash[("📊 Live dashboard")]
 
-    subgraph ci["⚙️ GitHub Actions"]
-        direction LR
-        checks["🧹 lint + tests<br/>🧪 regression<br/>🔎 Trivy"]
-        gate{{"🛡️ tfsec gate"}}
-        checks --> gate
-    end
-
-    blocked(["⛔ blocked"])
-
-    subgraph local["💻 Local sandbox · loopback only"]
-        direction LR
-        tf["🏗️ terraform<br/>apply"]
-        aws[("☁️ floci-core<br/>AWS")]
-        az[("☁️ floci-az<br/>Azure")]
-        loop["🔁 verify<br/>drift · agent"]
-        tf --> aws & az --> loop
-    end
-
-    dash[("📊 Dashboard")]
-
-    dev --> checks
+    dev --> checks --> gate
     gate -- "HIGH / CRITICAL" --> blocked
     gate -- "PASS" --> tf
+    tf --> aws & az
+    aws & az --> loop
     loop -. "JSON" .-> dash
 
     classDef neutral fill:#334155,stroke:#64748b,color:#f8fafc
@@ -50,8 +41,6 @@ flowchart LR
     class blocked bad
     class tf,loop good
     class aws,az,dash cloud
-    style ci    fill:transparent,stroke:#a78bfa,stroke-width:2px,stroke-dasharray:6 4,color:#8b5cf6
-    style local fill:transparent,stroke:#5eead4,stroke-width:2px,stroke-dasharray:6 4,color:#14b8a6
     linkStyle default stroke:#94a3b8,stroke-width:2px
 ```
 
