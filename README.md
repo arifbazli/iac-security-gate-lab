@@ -12,34 +12,31 @@ real cloud.
 ## How it works
 
 ```mermaid
-%%{init: {"flowchart": {"nodeSpacing": 40, "rankSpacing": 50, "padding": 16, "wrappingWidth": 400}, "themeVariables": {"fontSize": "20px"}}}%%
-flowchart TD
-    dev(["👩‍💻 Push / Pull Request"])
-    checks["🧹 Lint · 🧪 Tests · 🔎 Trivy"]
-    gate{{"🛡️ tfsec security gate"}}
+%%{init: {"flowchart": {"nodeSpacing": 25, "rankSpacing": 35, "padding": 10, "wrappingWidth": 300}, "themeVariables": {"fontSize": "16px"}}}%%
+flowchart LR
+    checks(["👩‍💻 Push / PR<br/>🧹 Lint · 🧪 Tests · 🔎 Trivy"])
+    gate{{"🛡️ tfsec gate"}}
     blocked(["⛔ Blocked"])
-    tf["🏗️ terraform apply"]
-    aws[("☁️ AWS · floci")]
-    az[("☁️ Azure · floci-az")]
-    loop["🔁 Verify · drift · agent"]
-    dash[("📊 Live dashboard")]
+    tf["🏗️ terraform<br/>apply"]
+    aws[("☁️ AWS")]
+    az[("☁️ Azure")]
+    dash[("📊 Live<br/>dashboard")]
 
-    dev --> checks --> gate
-    gate -- "HIGH / CRITICAL" --> blocked
+    checks --> gate
+    gate -- "HIGH" --> blocked
     gate -- "PASS" --> tf
     tf --> aws & az
-    aws & az --> loop
-    loop -. "JSON" .-> dash
+    aws & az -.-> dash
 
     classDef neutral fill:#334155,stroke:#64748b,color:#f8fafc
     classDef gateS   fill:#7c3aed,stroke:#a78bfa,color:#fff
     classDef bad     fill:#dc2626,stroke:#fca5a5,color:#fff
     classDef good    fill:#0d9488,stroke:#5eead4,color:#fff
     classDef cloud   fill:#2563eb,stroke:#93c5fd,color:#fff
-    class dev,checks neutral
+    class checks neutral
     class gate gateS
     class blocked bad
-    class tf,loop good
+    class tf good
     class aws,az,dash cloud
     linkStyle default stroke:#94a3b8,stroke-width:2px
 ```
