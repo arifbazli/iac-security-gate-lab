@@ -1,27 +1,24 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="UTF-8" />
-<meta http-equiv="refresh" content="0; url=/aws" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<meta name="color-scheme" content="dark" />
-<meta name="description" content="IaC Security Gate Lab — tfsec gate, floci-emulated AWS + Azure, bounded infra agent." />
-<title>IaC Security Gate Lab</title>
+<meta name="color-scheme" content="dark light" />
+<meta name="description" content="Terraform for AWS and Azure, blocked by a tfsec security gate before it reaches local cloud emulators." />
+<title>IaC Security Gate Lab — Overview</title>
+<script src="/theme.js"></script>
 <link rel="stylesheet" href="/style.css" />
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%2300d4aa'/%3E%3C/svg%3E" />
+<link rel="icon" href="/favicon.svg" type="image/svg+xml" />
 </head>
-<body>
-<!-- Static fallback only -- the _redirects file is the real mechanism
-     and fires before this is ever served. This exists so the page
-     still makes sense if a client ignores both the meta-refresh and
-     the edge redirect (e.g. viewing raw source, some crawlers). -->
-<div class="dash-wrap" style="display:flex;align-items:center;justify-content:center;min-height:80vh;text-align:center;">
-  <div>
-    <div class="dash-title">iac-security-gate-lab</div>
-    <p style="margin-top:12px;color:var(--text-secondary);font-size:13px;">
-      Redirecting to <a href="/aws" style="color:var(--teal)">/aws</a>&hellip;
-    </p>
-  </div>
-</div>
+<body data-page="overview">
+<a class="skip" href="#main">Skip to content</a>
+<header class="topbar" id="topbar"></header>
+<main id="main" class="wrap" tabindex="-1">
+  <div class="loading" role="status"><span class="spinner"></span> Loading dashboard…</div>
+</main>
+<footer class="foot wrap" id="foot"></footer>
+<div id="toast" class="toast" role="alert" hidden></div>
+<div id="aria-live" class="sr-only" aria-live="polite"></div>
+<script src="/app.js"></script>
 </body>
 </html>
