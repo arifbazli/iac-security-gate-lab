@@ -183,20 +183,20 @@ function ring(value, total, tone = 'brand', label = '') {
 }
 function freshTag(t, src) {
   const f = freshness(t);
-  const srcTxt = src === 'ci' ? 'updated by CI' : 'from last local run';
-  return `<span class="fresh fresh--${f}" title="${esc(fmtDate(t))}"><i></i>${t ? `Updated ${ago(t)}` : 'No data yet'} · ${srcTxt}</span>`;
+  const srcTxt = src === 'ci' ? 'updated by CI' : 'from the last local run of the scripts';
+  return `<span class="fresh fresh--${f}" title="${esc(`${t ? fmtDate(t) : 'No data yet'} — ${srcTxt}`)}"><i></i>${t ? ago(t) : 'no data'}${src === 'ci' ? '' : ' · local'}</span>`;
 }
 function runBtn(cfg, name) {
   if (!IS_LOCAL || !cfg.live || !['scan', 'verify', 'drift', 'deploy'].includes(name)) return '';
-  return `<button class="btn btn--ghost btn--sm" data-run="${name}">${icon('play')} Run</button>`;
+  return `<button class="btn btn--ghost btn--xs" data-run="${name}" title="Run ${name} now">${icon('play')}</button>`;
 }
-function card({ id, ic, title, sub, body, t, src, cfg, run, wide, tone, nofoot }) {
-  return `<article class="card ${wide ? 'card--wide' : ''} ${tone ? `card--${tone}` : ''}" id="${id}">
-    <header class="card-h"><span class="card-ic">${icon(ic)}</span>
-      <div><h3>${title}</h3><p class="muted">${sub}</p></div></header>
-    <div class="card-b">${body}</div>
-    ${nofoot ? '' : `<footer class="card-f">${freshTag(t, src)}${run ? runBtn(cfg, run) : ''}</footer>`}
-  </article>`;
+// Compact card: everything meta (help, freshness, run) lives in the header row.
+function card({ id, ic, title, sub, body, t, src, cfg, run, tone, nofoot, cls = '' }) {
+  return `<article class="card ${tone ? `card--${tone}` : ''} ${cls}" id="${id}">
+    <header class="card-h"><span class="card-ic">${icon(ic)}</span><h3>${title}</h3>
+      <span class="help" tabindex="0" title="${esc(sub)}" aria-label="${esc(sub)}">${icon('info')}</span>
+      <span class="card-meta">${nofoot ? '' : freshTag(t, src)}${run ? runBtn(cfg, run) : ''}</span></header>
+    <div class="card-b">${body}</div></article>`;
 }
 function empty(msg, cmd) {
   return `<div class="empty">${icon('info')}<span>${msg}${cmd ? ` Run <code>${esc(cmd)}</code>.` : ''}</span></div>`;
@@ -215,7 +215,7 @@ function renderTopbar() {
       ${IS_LOCAL ? `<span class="chip chip--live" id="live-badge" hidden>● Live</span>
         <button class="btn btn--primary btn--sm" id="trigger">${icon('play')} Run pipeline</button>` : ''}
       <button class="icon-btn" id="theme" aria-label="Switch to ${theme === 'dark' ? 'light' : 'dark'} theme">${icon(theme === 'dark' ? 'sun' : 'moon')}</button>
-      <a class="icon-btn" href="${REPO}" target="_blank" rel="noopener" aria-label="GitHub repository">${icon('github')}</a>
+      <a class="icon-btn" href="${REPO}" target="_blank" rel="noopener" aria-label="GitHub repository" title="GitHub repository">${icon('github')}</a>
     </div></div>`;
   $('#theme').onclick = () => {
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
@@ -227,11 +227,7 @@ function renderTopbar() {
   const tr = $('#trigger');
   if (tr) tr.onclick = () => runAction(tr, '/trigger', 'Pipeline triggered');
 }
-function renderFoot() {
-  $('#foot').innerHTML = `<p>Terraform must pass a <b>tfsec</b> security gate before it is applied — and only ever to local
-    <a href="https://floci.io" target="_blank" rel="noopener">floci</a> emulators. No real cloud, no cost.</p>
-    <p class="muted"><a href="${REPO}" target="_blank" rel="noopener">GitHub</a> · <a href="${REPO}/blob/main/CONTEXT.md" target="_blank" rel="noopener">Architecture</a> · MIT licence</p>`;
-}
+function renderFoot() { const f = $('#foot'); if (f) f.remove(); }
 let lastCiTs = null;
 function paintSync() {
   const el = $('#sync-txt'); if (!el) return;
@@ -244,30 +240,28 @@ function paintSync() {
 // ── cloud page ──────────────────────────────────────────────
 const ui = { sev: 'ALL', q: '' };
 
+// Verdict + severity counts in one strip.
 function heroHTML(cfg, d) {
   const g = gateState(d.scan);
   const t = parseTs(d.scan?.timestamp);
+  const c = (!isErr(d.scan) && d.scan.counts) || {};
   const ic = g.state === 'pass' ? 'check' : g.state === 'fail' ? 'x' : 'info';
-  const fix = g.top ? `<a class="btn btn--light" href="https://avd.aquasec.com/misconfig/${esc(g.top.rule_id.toLowerCase())}" target="_blank" rel="noopener">How to fix ${icon('ext')}</a>` : '';
+  const fix = g.top ? `<a class="btn btn--light btn--sm" href="https://avd.aquasec.com/misconfig/${esc(g.top.rule_id.toLowerCase())}" target="_blank" rel="noopener">How to fix ${icon('ext')}</a>` : '';
+  const tiles = [['CRITICAL', 'Critical'], ['HIGH', 'High'], ['MEDIUM', 'Medium'], ['LOW', 'Low']].map(([k, l]) => {
+    const n = c[k.toLowerCase()] || 0;
+    return `<button class="sev sev--${k.toLowerCase()} ${n ? '' : 'sev--zero'}" data-sev="${k}" title="${k === 'CRITICAL' || k === 'HIGH' ? 'Blocks deploy' : 'Does not block deploy'} — click to filter findings" aria-label="${n} ${l} findings — filter list">
+      <span class="sev-n">${n}</span><span class="sev-l">${l}</span></button>`;
+  }).join('');
   return `<section class="hero hero--${g.state}" aria-labelledby="hero-t">
     <div class="hero-ic">${icon(ic)}</div>
     <div class="hero-main">
-      <p class="eyebrow">${cfg.name} · security gate</p>
+      <p class="eyebrow">${cfg.name} security gate · ${freshTag(t, 'ci')}</p>
       <h1 id="hero-t">${esc(g.title)}</h1>
-      <p class="hero-txt">${esc(g.text)}</p>
-      <div class="hero-actions"><a class="btn btn--light" href="#findings">View findings ${icon('arrow')}</a>${fix}${runBtn(cfg, 'scan')}</div>
+      <p class="hero-txt" title="${esc(g.text)}">${esc(g.text)}</p>
     </div>
-    <div class="hero-meta">${freshTag(t, 'ci')}</div>
+    <div class="hero-actions">${fix}${runBtn(cfg, 'scan')}</div>
+    <div class="sev-row" role="group" aria-label="Findings by severity">${tiles}</div>
   </section>`;
-}
-function sevTilesHTML(scan) {
-  const c = (!isErr(scan) && scan.counts) || {};
-  const tiles = [['CRITICAL', 'Critical', 'Blocks deploy'], ['HIGH', 'High', 'Blocks deploy'], ['MEDIUM', 'Medium', 'Review soon'], ['LOW', 'Low', 'Nice to fix']];
-  return `<div class="sev-grid">${tiles.map(([k, l, h]) => {
-    const n = c[k.toLowerCase()] || 0;
-    return `<button class="sev sev--${k.toLowerCase()} ${n ? '' : 'sev--zero'}" data-sev="${k}" aria-label="${n} ${l} findings — show in list">
-      <span class="sev-n">${n}</span><span class="sev-l">${l}</span><span class="sev-h">${h}</span></button>`;
-  }).join('')}</div>`;
 }
 function growthCard(cfg, g) {
   const t = parseTs(g?.timestamp);
@@ -277,12 +271,12 @@ function growthCard(cfg, g) {
     const done = g.status === 'complete';
     const n = done ? g.total_queued : g.applied_count || 0;
     body = `<div class="metric">${ring(n, g.total_queued, 'brand', `${n} of ${g.total_queued} resources rolled out`)}
-      <div><div class="big">${n}<span> / ${g.total_queued}</span></div><p class="muted">resources created in the emulator</p>
-      ${done ? '<p class="ok-txt">Rollout complete 🎉</p>' : `<p class="small">Next: <code title="${esc(g.next_target)}">${esc(shortAddr(g.next_target))}</code></p>`}</div></div>`;
+      <div class="metric-t"><div class="big">${n}<span> / ${g.total_queued}</span></div>
+      ${done ? '<p class="ok-txt">Rollout complete 🎉</p>' : `<p class="small muted">next <code title="${esc(g.next_target)}">${esc(shortAddr(g.next_target))}</code></p>`}</div></div>`;
   }
   const ci = ciUpdates(cfg, 'growth');
-  return card({ id: 'c-growth', ic: 'rocket', title: 'Rollout progress',
-    sub: ci ? 'CI adds one resource per run, safely and in order.' : 'Resources are added one at a time, safely and in order.',
+  return card({ id: 'c-growth', ic: 'rocket', title: 'Rollout',
+    sub: `${ci ? 'CI adds' : 'Resources are added'} one resource at a time, safely and in order. Shows how many exist in the emulator.`,
     body, t, src: ci ? 'ci' : 'local' });
 }
 function verifyCard(cfg, v) {
@@ -293,28 +287,28 @@ function verifyCard(cfg, v) {
     const ok = v.all_passed;
     tone = ok ? '' : 'warn';
     body = `<div class="metric">${ring(v.passed, v.total, ok ? 'ok' : 'warn')}
-      <div><div class="big">${v.passed}<span> / ${v.total}</span></div>
-      <p class="muted">${ok ? 'All checked resources respond' : `${v.total - v.passed} resource(s) not reachable`}</p></div></div>`;
+      <div class="metric-t"><div class="big">${v.passed}<span> / ${v.total}</span></div>
+      <p class="small muted">${ok ? 'all resources respond' : `${v.total - v.passed} not reachable`}</p></div></div>`;
   } else {
     const issues = v.unexpected_issues || 0, known = (v.results || []).filter(r => r.known_issue).length;
     tone = issues ? 'warn' : '';
     body = `<div class="metric">${ring(v.found, v.total, issues ? 'warn' : 'ok')}
-      <div><div class="big">${v.found}<span> / ${v.total}</span></div><p class="muted">resources found in the emulator</p>
-      <p class="small">${issues ? `<span class="tag tag--warn">${plural(issues, 'unexpected issue')}</span> ` : ''}${known > 0 ? `<span class="tag">${known} known emulator gaps</span>` : ''}</p></div></div>`;
+      <div class="metric-t"><div class="big">${v.found}<span> / ${v.total}</span></div>
+      <p class="small">${issues ? `<span class="tag tag--warn">${issues} unexpected</span> ` : ''}${known ? `<span class="tag" title="Documented emulator limitations">${known} known gaps</span>` : ''}</p></div></div>`;
   }
-  return card({ id: 'c-verify', ic: 'pulse', title: 'Health check', sub: 'Calls the cloud API directly to confirm resources really exist.', body, t, src: 'local', cfg, run: 'verify', tone });
+  return card({ id: 'c-verify', ic: 'pulse', title: 'Health check', sub: 'Calls the cloud API directly to confirm the resources really exist (does not trust Terraform state).', body, t, src: 'local', cfg, run: 'verify', tone });
 }
 function deployCard(cfg, dep) {
   if (!cfg.hasDeploy) {
-    return card({ id: 'c-deploy', ic: 'box', title: 'Deployment', sub: 'How Azure resources are created.',
-      body: `<p class="note">${icon('info')} Azure has no one-shot deploy — resources are created step by step by the rollout above.</p>`, nofoot: true });
+    return card({ id: 'c-deploy', ic: 'box', title: 'Deployment', sub: 'How Azure resources are created.', nofoot: true,
+      body: `<p class="note">Azure has no one-shot deploy — resources are created step by step by the rollout.</p>` });
   }
   const t = parseTs(dep?.timestamp);
   let body;
   if (isErr(dep) || !dep.outputs) body = empty('Not deployed yet.', 'scripts/deploy.sh');
   else {
     const outs = Object.entries(dep.outputs);
-    body = `<div class="kv">${outs.slice(0, 5).map(([k, v]) => `<div><span>${esc(k.replace(/_/g, ' '))}</span><code title="${esc(v.value)}">${esc(String(v.value).split(':').pop())}</code></div>`).join('')}</div>`;
+    body = `<div class="kv">${outs.slice(0, 5).map(([k, v]) => `<div><span>${esc(k.replace(/_(id|arn)$/, '').replace(/_/g, ' '))}</span><code title="${esc(v.value)}">${esc(String(v.value).split(':').pop())}</code></div>`).join('')}</div>`;
   }
   return card({ id: 'c-deploy', ic: 'box', title: 'Last deployment', sub: 'Key values Terraform reported after the last full deploy.', body, t, src: 'local', cfg, run: 'deploy' });
 }
@@ -322,13 +316,13 @@ function sparkline(hist) {
   const runs = Array.isArray(hist) ? hist.slice(-20) : [];
   if (runs.length < 2) return '';
   const vals = runs.map(r => (r.changes || []).filter(c => !(c.actions || []).every(a => a === 'no-op')).length);
-  const max = Math.max(1, ...vals), W = 300, H = 56, step = W / (vals.length - 1);
-  const pts = vals.map((v, i) => [i * step, H - 6 - (v / max) * (H - 14)]);
+  const max = Math.max(1, ...vals), W = 300, H = 40, step = W / (vals.length - 1);
+  const pts = vals.map((v, i) => [i * step, H - 5 - (v / max) * (H - 10)]);
   const path = pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(' ');
-  return `<figure class="spark"><svg viewBox="-4 0 ${W + 8} ${H}" preserveAspectRatio="none" role="img" aria-label="Drift changes over the last ${vals.length} runs">
+  return `<figure class="spark" title="Changes found per drift check (max ${max})"><svg viewBox="-4 0 ${W + 8} ${H}" preserveAspectRatio="none" role="img" aria-label="Drift changes over the last ${vals.length} checks">
       <path class="spark-area" d="${path} L${W} ${H} L0 ${H} Z"/><path class="spark-line" d="${path}"/>
-      ${pts.map((p, i) => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="3.5"><title>${fmtDate(parseTs(runs[i].timestamp))}: ${plural(vals[i], 'change')}</title></circle>`).join('')}
-    </svg><figcaption><span>${fmtDate(parseTs(runs[0].timestamp)).split(',')[0]}</span><span>Changes per check · max ${max}</span><span>latest</span></figcaption></figure>`;
+      ${pts.map((p, i) => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="3"><title>${fmtDate(parseTs(runs[i].timestamp))}: ${plural(vals[i], 'change')}</title></circle>`).join('')}
+    </svg></figure>`;
 }
 function driftCard(cfg, dr, hist) {
   const t = parseTs(dr?.timestamp);
@@ -339,15 +333,13 @@ function driftCard(cfg, dr, hist) {
     const [tn, label, txt] = DRIFT_TEXT[cls] || ['warn', 'Drift detected', 'The emulator differs from the code.'];
     tone = tn === 'bad' ? 'bad' : tn === 'warn' ? 'warn' : '';
     const changes = (dr.changes || []).filter(c => !(c.actions || []).every(a => a === 'no-op'));
-    const row = c => { const [k, l] = changeKind(c.actions); return `<li><span class="tag tag--${k}">${l}</span><code title="${esc(c.address)}">${esc(shortAddr(c.address))}</code></li>`; };
     const pending = (dr.pending_growth || []).length;
-    body = `<div class="drift-top"><span class="status status--${tn}">${esc(label)}</span><p>${esc(txt)}</p></div>
+    body = `<div class="drift-top"><span class="status status--${tn}">${esc(label)}</span><span class="small muted">${esc(txt)}</span></div>
       ${sparkline(hist)}
-      ${changes.length ? `<ul class="changes">${changes.slice(0, 4).map(row).join('')}</ul>
-        ${changes.length > 4 ? `<details class="more"><summary>Show all ${changes.length} changes</summary><ul class="changes">${changes.slice(4).map(row).join('')}</ul></details>` : ''}` : ''}
-      ${pending ? `<p class="small muted">${plural(pending, 'resource')} not created yet — that is rollout, not drift.</p>` : ''}`;
+      ${changes.length ? `<ul class="changes scroll">${changes.map(c => { const [k, l] = changeKind(c.actions); return `<li><span class="tag tag--${k}">${l}</span><code title="${esc(c.address)}">${esc(shortAddr(c.address))}</code></li>`; }).join('')}</ul>` : ''}
+      ${pending ? `<p class="small muted">${plural(pending, 'resource')} not created yet — rollout, not drift.</p>` : ''}`;
   }
-  return card({ id: 'c-drift', ic: 'git', title: 'Infrastructure drift', sub: 'Does the running environment still match the code?', body, t, src: 'local', cfg, run: 'drift', wide: true, tone });
+  return card({ id: 'c-drift', ic: 'git', title: 'Drift', sub: 'Does the running environment still match the Terraform code?', body, t, src: 'local', cfg, run: 'drift', tone, cls: 'card--grow' });
 }
 function agentCard(cfg, ag) {
   const arr = Array.isArray(ag) ? ag : [];
@@ -361,35 +353,36 @@ function agentCard(cfg, ag) {
     for (const e of events.slice().reverse()) {
       const p = dedup[dedup.length - 1];
       if (p && p.kind === e.kind && p.action === e.action && p.reason === e.reason) p.n++;
-      else if (dedup.length < 4) dedup.push({ ...e, n: 1 });
+      else if (dedup.length < 6) dedup.push({ ...e, n: 1 });
     }
-    body = `<ol class="timeline">${dedup.map(e => {
+    body = `<ol class="timeline scroll">${dedup.map(e => {
       const [tn, title, txt] = friendlyAgent(e);
-      return `<li class="tl tl--${tn}" title="${esc(`${e.kind}.${e.action}: ${e.reason || ''}`)}">
+      return `<li class="tl tl--${tn}" title="${esc(`${txt}\n\n${e.kind}.${e.action}: ${e.reason || ''}`)}">
         <span class="tl-dot"></span><div><b>${esc(title)}</b>${e.n > 1 ? ` <span class="tag">×${e.n}</span>` : ''}
-        <p class="muted">${esc(txt)}</p><time>${esc(fmtDate(parseTs(e.timestamp)))}</time></div></li>`;
-    }).join('') || '<li class="muted">Only heartbeats so far — nothing needed fixing.</li>'}</ol>`;
+        <time>${esc(fmtDate(parseTs(e.timestamp)))}</time></div></li>`;
+    }).join('') || '<li class="muted small">Only heartbeats so far — nothing needed fixing.</li>'}</ol>`;
   }
-  return card({ id: 'c-agent', ic: 'bot', title: 'Auto-remediation agent', sub: 'Fixes only safe drift on its own; anything risky waits for a human.', body, t, src: 'local' });
+  return card({ id: 'c-agent', ic: 'bot', title: 'Auto-fix agent', sub: 'Fixes only safe drift on its own; anything risky waits for a human. Hover an entry for details.', body, t, src: 'local', cls: 'card--grow' });
 }
 
 function findingsHTML(cfg, scan) {
   const all = (!isErr(scan) && scan.findings) || [];
-  const order = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
   const counts = all.reduce((a, f) => (a[f.severity] = (a[f.severity] || 0) + 1, a), {});
   const chips = ['ALL', 'CRITICAL', 'HIGH', 'MEDIUM', 'LOW'].map(s =>
     `<button class="fchip ${ui.sev === s ? 'on' : ''}" data-filter="${s}" aria-pressed="${ui.sev === s}">${s === 'ALL' ? 'All' : s[0] + s.slice(1).toLowerCase()} <span>${s === 'ALL' ? all.length : counts[s] || 0}</span></button>`).join('');
-  return `<section class="panel" id="findings" aria-labelledby="f-t">
-    <div class="panel-h"><div><h2 id="f-t">Security findings</h2><p class="muted">What tfsec found in the ${cfg.name} Terraform code. Click a row for details and a fix guide.</p></div></div>
-    <div class="toolbar"><div class="fchips" role="group" aria-label="Filter by severity">${chips}</div>
-      <label class="search">${icon('search')}<input id="fsearch" type="search" placeholder="Search findings…" value="${esc(ui.q)}" aria-label="Search findings"></label></div>
-    <div id="flist">${findingsList(cfg, all, order)}</div></section>`;
+  return `<section class="panel findings" id="findings" aria-labelledby="f-t">
+    <div class="panel-h"><span class="card-ic">${icon('search')}</span><h2 id="f-t">Findings</h2>
+      <span class="help" tabindex="0" title="What tfsec found in the ${cfg.name} Terraform code. Click a row for details and a fix guide.">${icon('info')}</span>
+      <label class="search">${icon('search')}<input id="fsearch" type="search" placeholder="Search…" value="${esc(ui.q)}" aria-label="Search findings"></label></div>
+    <div class="fchips" role="group" aria-label="Filter by severity">${chips}</div>
+    <div id="flist" class="scroll">${findingsList(cfg, all)}</div></section>`;
 }
-function findingsList(cfg, all, order) {
+const SEV_ORDER = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
+function findingsList(cfg, all) {
   const q = ui.q.trim().toLowerCase();
   const list = all.filter(f => (ui.sev === 'ALL' || f.severity === ui.sev) &&
     (!q || `${f.description} ${f.rule_id} ${f.resource}`.toLowerCase().includes(q)))
-    .sort((a, b) => order[a.severity] - order[b.severity]);
+    .sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity]);
   if (!all.length) return empty('No findings — the code is clean. 🎉');
   if (!list.length) return empty('No findings match this filter.');
   const groups = {};
@@ -403,27 +396,24 @@ function findingsList(cfg, all, order) {
 }
 
 function renderCloud(cfg, d) {
-  const old = ['deploy', 'verify', 'drift', 'agent', ...(ciUpdates(cfg, 'growth') ? [] : ['growth'])].map(k => parseTs(k === 'agent' ? (Array.isArray(d.agent) ? d.agent[d.agent.length - 1]?.timestamp : null) : d[k]?.timestamp)).filter(Boolean);
-  const oldest = old.length ? Math.max(...old) : null;
-  const notice = oldest && Date.now() - oldest > 14 * DAY
-    ? `<p class="notice">${icon('info')}<span>CI refreshes the <b>security scan</b>${cfg.key === 'aws' ? ' and <b>rollout</b>' : ''} automatically. The other cards show the last <b>local run</b> against the emulator (${esc(fmtDate(oldest).split(',')[0])}) and update when the scripts are run again.</span></p>` : '';
-  $('#main').innerHTML = `${heroHTML(cfg, d)}${sevTilesHTML(d.scan)}
-    <div class="sec-h"><h2>Environment health</h2><p class="muted">The ${cfg.name} emulator (${cfg.emulator}, port ${cfg.port}).</p></div>${notice}
-    <div class="grid">${growthCard(cfg, d.growth)}${verifyCard(cfg, d.verify)}${deployCard(cfg, d.deploy)}${driftCard(cfg, d.drift, d.driftHist)}${agentCard(cfg, d.agent)}</div>
-    ${findingsHTML(cfg, d.scan)}`;
+  $('#main').innerHTML = `<div class="screen">${heroHTML(cfg, d)}
+    <div class="board">
+      <div class="col col--metrics">${growthCard(cfg, d.growth)}${verifyCard(cfg, d.verify)}${deployCard(cfg, d.deploy)}</div>
+      <div class="col">${driftCard(cfg, d.drift, d.driftHist)}${agentCard(cfg, d.agent)}</div>
+      ${findingsHTML(cfg, d.scan)}
+    </div></div>`;
   wireCloud(cfg, d);
 }
 function wireCloud(cfg, d) {
   const all = (!isErr(d.scan) && d.scan.findings) || [];
-  const order = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
   const redraw = () => {
-    $('#flist').innerHTML = findingsList(cfg, all, order);
+    $('#flist').innerHTML = findingsList(cfg, all);
     $$('.fchip').forEach(b => { const on = b.dataset.filter === ui.sev; b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); });
   };
   $$('.fchip').forEach(b => b.onclick = () => { ui.sev = b.dataset.filter; redraw(); });
-  $$('.sev').forEach(b => b.onclick = () => { ui.sev = b.dataset.sev; redraw(); $('#findings').scrollIntoView({ behavior: 'smooth' }); });
+  $$('.sev').forEach(b => b.onclick = () => { ui.sev = b.dataset.sev; redraw(); $('#findings').scrollIntoView({ behavior: 'smooth', block: 'nearest' }); });
   const s = $('#fsearch');
-  if (s) s.oninput = () => { ui.q = s.value; $('#flist').innerHTML = findingsList(cfg, all, order); };
+  if (s) s.oninput = () => { ui.q = s.value; $('#flist').innerHTML = findingsList(cfg, all); };
   wireRunButtons();
 }
 
@@ -437,25 +427,17 @@ function overviewCard(cfg, d) {
     <div class="ov-h"><span class="ov-cloud">${icon('cloud')} ${cfg.name}</span>
       <span class="status status--${g.state === 'pass' ? 'ok' : g.state === 'fail' ? 'bad' : 'muted'}">${g.state === 'pass' ? 'Passing' : g.state === 'fail' ? 'Blocked' : 'No data'}</span></div>
     <h2>${esc(g.title)}</h2><p class="muted ov-txt">${esc(g.text)}</p>
-    <div class="ov-sev">${['critical', 'high', 'medium', 'low'].map(k => `<span class="mini mini--${k}"><b>${c[k] || 0}</b>${k}</span>`).join('')}</div>
-    <div class="ov-foot">${gr ? `<div class="ov-roll">${ring(n, gr.total_queued, 'brand')}<div><b>${n} / ${gr.total_queued}</b><span class="muted">rolled out</span></div></div>` : '<span></span>'}
-      <span class="ov-go">Open ${cfg.name} ${icon('arrow')}</span></div></a>`;
+    <div class="ov-foot"><div class="ov-sev">${['critical', 'high', 'medium', 'low'].map(k => `<span class="mini mini--${k}"><b>${c[k] || 0}</b>${k}</span>`).join('')}</div>
+      ${gr ? `<div class="ov-roll">${ring(n, gr.total_queued, 'brand')}<div><b>${n} / ${gr.total_queued}</b><span class="muted">rolled out</span></div></div>` : ''}
+      <span class="ov-go">Open ${icon('arrow')}</span></div></a>`;
 }
 function renderOverview(aws, az) {
-  $('#main').innerHTML = `<section class="intro">
-      <p class="eyebrow">Shift-left infrastructure security</p>
-      <h1>Insecure Terraform never reaches the cloud.</h1>
-      <p class="lead">Every change is scanned by <b>tfsec</b>. HIGH or CRITICAL issues block the deploy; everything else is applied to local AWS and Azure emulators — no real cloud, no cost.</p>
-    </section>
+  $('#main').innerHTML = `<div class="screen">
+    <section class="intro"><h1>Insecure Terraform never reaches the cloud.</h1>
+      <p class="lead">Every change is scanned by <b>tfsec</b>. HIGH or CRITICAL issues block the deploy; everything else rolls out to local AWS and Azure emulators — no real cloud, no cost.</p></section>
     <div class="ov-grid">${overviewCard(CLOUDS.aws, aws)}${overviewCard(CLOUDS.azure, az)}</div>
-    <section class="panel how"><div class="panel-h"><div><h2>How it works</h2><p class="muted">From pull request to emulator, with a hard security stop in between.</p></div></div>
-      <ol class="steps">
-        <li>${icon('git')}<b>1 · Push</b><span>A pull request or the scheduled CI run starts the pipeline.</span></li>
-        <li>${icon('shield')}<b>2 · Gate</b><span>tfsec scans the Terraform. HIGH / CRITICAL findings stop here.</span></li>
-        <li>${icon('rocket')}<b>3 · Roll out</b><span>Code that passes is applied to the floci emulators, one resource at a time.</span></li>
-        <li>${icon('bot')}<b>4 · Watch</b><span>Health checks, drift detection and a bounded agent keep it in sync.</span></li>
-      </ol>
-      <img class="diagram" src="/pipeline.svg" alt="Pipeline diagram: push, tfsec gate, blocked or terraform apply to AWS and Azure emulators, dashboard" width="880" height="270" loading="lazy"></section>`;
+    <section class="panel how"><img class="diagram" src="/pipeline.svg" alt="Pipeline: push, tfsec gate, blocked on HIGH/CRITICAL or terraform apply to the AWS and Azure emulators, dashboard" width="880" height="270"></section>
+  </div>`;
 }
 
 // ── data refresh / live mode ────────────────────────────────

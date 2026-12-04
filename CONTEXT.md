@@ -794,14 +794,24 @@ in `dashboard/public/`, no build step, no framework.
 (308). `_redirects` is intentionally empty; `/` used to bounce to `/aws` but
 is now the Overview.
 
-### Cloud page layout (top to bottom)
+### Cloud page layout
+
+**Single screen, no page scroll** on laptops and desktops (viewport at least
+1024 × 600). The body is locked to the window height, and only the findings
+list, the agent timeline and the drift change list scroll inside their own
+panels. Below 1024 px wide (tablets and phones) the page falls back to
+normal scrolling. Card descriptions sit behind an ⓘ tooltip, and each card's
+freshness and Run button live in its header, to save vertical space.
+
+Layout: a verdict strip across the top, then three columns:
+rollout, health and deployment | drift and auto-fix agent | findings.
 
 1. **Gate verdict.** One plain-English sentence derived from
    `tfsec-*-last.json`: "Secure — ready to deploy" or "Blocked — N issues
    must be fixed", with the first blocking finding and a **How to fix**
    link to its Aqua AVD page (`avd.aquasec.com/misconfig/<rule-id>`).
-2. **Severity tiles** (Critical / High / Medium / Low). Clicking one
-   filters the findings list.
+2. **Severity tiles** (Critical / High / Medium / Low), in the verdict
+   strip. Clicking one filters the findings list.
 3. **Environment health cards:** Rollout progress (`growth-last*`), Health
    check (`verify-last*`), Last deployment (`deploy-last`, AWS only),
    Infrastructure drift (`drift-last*` + `drift-history*` sparkline), and
