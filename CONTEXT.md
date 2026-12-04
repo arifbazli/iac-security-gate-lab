@@ -16,6 +16,7 @@ quick start; this is *why the sandbox is built the way it is*. See also
 - [Known floci limitation](#known-floci-limitation)
 - [Known floci-az limitations](#known-floci-az-limitations)
 - [Growth loop](#growth-loop)
+- [Dashboard](#dashboard)
 - [Security decisions in code](#security-decisions-in-code)
 - [Research log](#research-log)
 
@@ -244,7 +245,7 @@ flowchart LR
         AZTF --> AZOPS
     end
 
-    AWSOPS --> DASH["dashboard<br/>/aws and /azure routes"]
+    AWSOPS --> DASH["dashboard<br/>/ overview · /aws/ · /azure/"]
     AZOPS --> DASH
 
     %% 2026 modern aesthetic: pure black-and-white, no amber accent --
@@ -464,7 +465,7 @@ layer rather than assumed:
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | Shell env, always the literal `test` | Never — `deploy.sh`/`agent-loop.sh` refuse real-looking values before running |
 | Raw tfsec JSON output | Local temp file | Never — `scan.sh` writes only a trimmed record (severity, rule_id, resource, description, line — no filesystem paths) to `dashboard/public/data/tfsec-last.json` |
 | `dashboard/public/data/*.json` (14 files: 10 AWS + 4 Azure) | Local disk, written by `scan.sh`/`deploy.sh`/`verify.sh`/`drift-check.sh`/`agent-loop.sh`/`grow-stack-azure.sh` | **Yes** — pushed to GitHub, then Cloudflare Pages, but only after `sync-dashboard.sh`'s credential gate passes |
-| `dashboard/public/{index.html,app.js,style.css,*.svg}` | Local disk | Yes — static assets, no runtime secrets by construction |
+| `dashboard/public/{index.html,aws/,azure/,app.js,theme.js,style.css,*.svg}` | Local disk | Yes — static assets, no runtime secrets by construction (see [Dashboard](#dashboard)) |
 | `floci-self-hosted` runner | Debian WSL machine | The runner process never leaves; only job logs and the two artifacts it uploads (`scan-result`, `dashboard-data`) transit GitHub's servers |
 | `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` | GitHub Actions encrypted secrets | Never printed to logs; scoped to Pages, used only by `publish-dashboard` / `deploy-dashboard.yml` |
 
@@ -775,6 +776,92 @@ reason, checking floci-az still accepts the change; (2) teach `scan.sh` to
 parse `trivy config -f json` (`Results[].Misconfigurations[]`); (3) make
 `test-gate.sh` pass on Trivy; (4) drop tfsec and its version pin.
 
+## Dashboard
+
+Live at <https://shift-left-cloud-sandbox.pages.dev> (the Cloudflare Pages
+project kept its original name so the URL never changed). Plain static files
+in `dashboard/public/`, no build step, no framework.
+
+### Pages
+
+| Route | Shows |
+|---|---|
+| `/` | Overview: AWS and Azure side by side (gate verdict, severity counts, rollout ring), a four-step "how it works", and the pipeline diagram (`pipeline.svg`). |
+| `/aws/` | AWS page, laid out status-first (below). |
+| `/azure/` | Azure page, same layout. The deployment card is a static note: Azure has no one-shot deploy, only incremental growth. |
+
+`/aws` and `/azure` without a trailing slash are redirected by Cloudflare
+(308). `_redirects` is intentionally empty; `/` used to bounce to `/aws` but
+is now the Overview.
+
+### Cloud page layout (top to bottom)
+
+1. **Gate verdict.** One plain-English sentence derived from
+   `tfsec-*-last.json`: "Secure — ready to deploy" or "Blocked — N issues
+   must be fixed", with the first blocking finding and a **How to fix**
+   link to its Aqua AVD page (`avd.aquasec.com/misconfig/<rule-id>`).
+2. **Severity tiles** (Critical / High / Medium / Low). Clicking one
+   filters the findings list.
+3. **Environment health cards:** Rollout progress (`growth-last*`), Health
+   check (`verify-last*`), Last deployment (`deploy-last`, AWS only),
+   Infrastructure drift (`drift-last*` + `drift-history*` sparkline), and
+   Auto-remediation agent (`agent-actions*` timeline).
+4. **Security findings:** severity filter chips, text search, grouping by
+   area (module name, or a resource-type prefix map), and expandable rows
+   showing rule, resource and line, plus a fix-guide link.
+
+Machine codes are translated for humans but never hidden. For example,
+`no_action.apply_drift` with a "destructive" reason becomes "Held a change
+for review", and the raw `kind.action: reason` stays in the row's tooltip.
+Drift classes map to In sync / Safe drift / Needs review / Frozen.
+
+### Data freshness: CI vs. local
+
+Every card footer says how old its data is and where it came from, because
+the two sources update on very different schedules:
+
+| Card | Refreshed by | How often |
+|---|---|---|
+| Gate verdict, severity tiles, findings (both clouds) | CI `scan` job | every pipeline run |
+| AWS rollout progress | CI `validate-and-grow` job (ephemeral floci-core) | scheduled runs (GitHub throttles the hourly cron to roughly daily on a quiet repo) |
+| Azure rollout, all health / drift / deploy / agent cards | a **local** run of the scripts against the emulators | only when someone runs them |
+
+Health and drift checks deliberately do **not** run in CI. `verify.sh` checks
+the resource IDs recorded by a local `deploy.sh`. `drift-check.sh` plans the
+full stack, so against CI's partially-grown stack (e.g. 5 of 62 resources)
+it would report the ungrown resources as "drift": a false alarm. When local
+data is older than 14 days the page shows a short notice saying so, rather
+than implying the whole dashboard is broken.
+
+### Files
+
+| File | Role |
+|---|---|
+| `index.html`, `aws/index.html`, `azure/index.html` | Near-empty shells; `<body data-page="overview\|aws\|azure">` tells `app.js` what to render. |
+| `app.js` | The single renderer for all three pages. Polls `/data/*.json` every 30 s (`?refresh=<ms>` overrides, minimum 5 s). Re-renders are skipped while a finding is expanded or the search box has focus, so a refresh never yanks the page from under the reader. |
+| `theme.js` | Loaded in `<head>`; applies the saved or system light/dark theme before first paint. It's a separate file because the CSP forbids inline scripts. |
+| `style.css` | Light and dark themes via `[data-theme]`, system font stack, responsive down to phone width, honours `prefers-reduced-motion`. |
+| `_headers` | CSP (`script-src 'self'`, `connect-src 'self'` + localhost data-server only), `nosniff`, `DENY` framing, HSTS; `/data/*` is `no-store`. |
+| `data/*.json` | Written by the scripts; see the data-plane table above. |
+
+### Local mode
+
+When the page is opened on `localhost` / `127.0.0.1` and
+`scripts/data-server.py` is running on `:7788`:
+- **Live updates:** the AWS page subscribes to its `/live` SSE stream (1 s
+  updates, "● Live" badge) and falls back to polling if the stream drops.
+- **Run buttons:** they appear on the scan, deploy, health-check and drift
+  cards, plus **Run pipeline** in the header. Each fetches a per-process
+  token from `/session` and POSTs to `/run/<name>` or `/trigger`; the
+  server only accepts its own script allowlist and allowed origins.
+
+None of this is reachable from the public site: browsers block HTTPS → HTTP
+localhost (mixed content), and the controls aren't rendered off-localhost.
+
+To preview locally:
+`python3 -m http.server 8788 -d dashboard/public`, then open
+<http://localhost:8788/> (8788 is one of `data-server.py`'s allowed origins).
+
 ## Security decisions in code
 
 Every non-obvious security decision in this repo is tagged `SEC_INTENT:` at
@@ -798,7 +885,8 @@ in someone's head. This table collects them in one place.
 | `.github/workflows/pipeline.yml` | `scan` is the one chokepoint job (AWS gate + fixture-aware Azure gate); `validate-and-grow` and `publish-dashboard` only run after it, `lint` and `gate-regression` succeed. Actions are SHA-pinned, tfsec/trivy are checksum-verified. |
 | `.github/workflows/pipeline.yml` | `scan`/`validate-and-grow` run on ephemeral `ubuntu-latest` runners, each installing its own pinned `tfsec` and fresh Podman — no shared, persistent state between CI runs and no dependency on the local WSL2 machine being online. `auto-fix.yml` is the only workflow still tied to `floci-self-hosted`. |
 | `.github/workflows/auto-fix.yml` | Auto-fix only runs behind an explicit human-applied `auto-fix` label on a same-repo PR (fork PRs refused; `repository_dispatch` removed). Tooling runs from the default branch, the PR checkout is data only, and it pushes only to the PR branch, never `main`. |
-| `.github/workflows/deploy-dashboard.yml` | Dashboard publish is treated as read-only w.r.t. infra, which is why it's allowed to deploy independently of the tfsec/terraform jobs. |
+| `.github/workflows/deploy-dashboard.yml` | Dashboard publish is treated as read-only w.r.t. infra, which is why it's allowed to deploy independently of the tfsec/terraform jobs. It republishes the newest `dashboard-data` + `scan-result` artifacts (`search_artifacts: true`), never the older JSON committed in the repo, so a UI-only deploy can't roll the live data backwards. |
+| `dashboard/public/app.js` | Works under the strict CSP in `_headers`: no inline scripts, no external scripts/fonts/CDNs, all data from same-origin `/data/*.json`. The Run / Run-pipeline buttons and SSE live mode only exist when the page is served from `localhost`, and every state-changing call is a token-protected POST to `data-server.py`'s fixed script allowlist. |
 | `wrangler.toml` | No `[vars]`, no KV, no D1, no Workers — kept empty deliberately so the "static assets only" claim is enforced by the config, not just documentation. |
 | `scripts/grow-stack.sh` | Applies exactly one `-target` per invocation, never advances past a failed target, never destroys, never edits `*.tf` — same "make the dangerous action impossible" philosophy as `agent-loop.sh`, independently implemented rather than shared. |
 | `growth-queue.yaml` | Ordering is load-bearing, not cosmetic — an address's dependencies must already appear earlier in the list. Reordering or removing an already-applied address after the fact is undefined behavior, not just a style issue. |
