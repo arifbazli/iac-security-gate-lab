@@ -1,1013 +1,546 @@
 /* ============================================================
-   Salus · Shift-Left Sandbox — dashboard renderer
-
-   Live mode  : connects to data-server.py SSE stream at
-                http://localhost:7788/live  (1-second updates)
-   Fallback   : fetches JSON files from data/ every 10 s
-                (works on Cloudflare Pages with no server)
+   IaC Security Gate Lab — dashboard
+   One renderer for three pages (body[data-page]):
+     overview  → both clouds side by side
+     aws/azure → status-first cloud page
+   Data:  static JSON in /data (published by CI), polled every 30 s.
+   Local: on localhost, AWS uses the data-server SSE stream and the
+          Run buttons call data-server.py (token-protected POSTs).
+   No external scripts/fonts — compatible with the strict CSP in _headers.
    ============================================================ */
-
 'use strict';
 
-// ── utils ──────────────────────────────────────────────────
-const $ = id => document.getElementById(id);
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const PAGE = document.body.dataset.page || 'overview';
+const IS_LOCAL = ['localhost', '127.0.0.1', ''].includes(location.hostname);
+const DATA_SERVER = 'http://localhost:7788';
+const REPO = 'https://github.com/arifbazli/iac-security-gate-lab';
+const REFRESH_MS = Math.max(5000, parseInt(new URLSearchParams(location.search).get('refresh'), 10) || 30000);
+const DAY = 86_400_000;
 
-function getRefreshMs() {
-  let fromQuery = null, fromStorage = null;
-  try { fromQuery = parseInt(new URLSearchParams(location.search).get('refresh'), 10); } catch {}
-  try { fromStorage = parseInt(localStorage.getItem('dashboard.refreshMs'), 10); } catch {}
-  const ms = fromQuery || fromStorage || 10_000;
-  return Math.max(2_000, ms);   // never poll faster than 2s
-}
-const REFRESH_MS    = getRefreshMs();   // ?refresh=<ms> or localStorage 'dashboard.refreshMs'
-const DATA_SERVER   = 'http://localhost:7788';  // local data-server
-
-// Absolute paths, not relative -- app.js is now loaded from two different
-// nested pages (/aws/, /azure/), and a relative 'data/...' path resolves
-// against the PAGE's URL, not the script's location. A relative path here
-// would 404 as /aws/data/tfsec-last.json instead of the real /data/... .
-// Confirmed via a real fetch test after the routing split (findings-list
-// silently fell back to "No scan data yet" -- every fetch was 404ing).
-const FETCH_TARGETS = [
-  '/data/tfsec-last.json',
-  '/data/deploy-last.json',
-  '/data/growth-last.json',
-  '/data/verify-last.json',
-  '/data/drift-last.json',
-  '/data/agent-actions.json',
+// ── cloud configuration ─────────────────────────────────────
+const AWS_MAP = [
+  ['aws_vpc', 'network'], ['aws_subnet', 'network'], ['aws_security_group', 'network'],
+  ['aws_route', 'network'], ['aws_internet_gateway', 'network'], ['aws_nat', 'network'], ['aws_flow_log', 'network'],
+  ['aws_s3', 'storage'], ['aws_dynamodb', 'storage'], ['aws_db', 'data'], ['aws_rds', 'data'], ['aws_elasticache', 'data'],
+  ['aws_instance', 'compute'], ['aws_lambda', 'compute'], ['aws_ecs', 'compute'], ['aws_eks', 'compute'],
+  ['aws_sqs', 'messaging'], ['aws_sns', 'messaging'], ['aws_msk', 'messaging'],
+  ['aws_iam', 'security'], ['aws_kms', 'security'], ['aws_secretsmanager', 'security'], ['aws_acm', 'security'],
+  ['aws_api_gateway', 'api'], ['aws_cloudwatch', 'api'],
 ];
-
-// Azure page data -- fetched independently of the AWS SSE/poll path above.
-// data-server.py's live snapshot only knows about the AWS files, so every
-// Azure card polls on its own cadence, never pushed over SSE. All 5 have
-// real scripts and real data as of the verify/drift/agent-loop siblings
-// merged 2026-08-14 -- deploy has no fetch target, it's a static
-// permanent-gap card (see azure/index.html), not data-driven.
-const FETCH_TARGETS_AZURE = [
-  '/data/tfsec-azure-last.json',
-  '/data/growth-last-azure.json',
-  '/data/verify-last-azure.json',
-  '/data/drift-last-azure.json',
-  '/data/agent-actions-azure.json',
-];
-
-// fmtDataAge: given epoch seconds (file mtime), return e.g. "3s ago" / "2m ago"
-function fmtDataAge(epochSec) {
-  if (!epochSec) return '—';
-  const diff = Math.floor(Date.now() / 1000 - epochSec);
-  if (diff < 5)   return 'just now';
-  if (diff < 60)  return `${diff}s ago`;
-  if (diff < 3600) return `${Math.floor(diff/60)}m ago`;
-  return `${Math.floor(diff/3600)}h ago`;
-}
-
-// Store latest mtimes from SSE snapshot for the live age ticker
-const _cardMtimes = {};
-setInterval(() => {
-  ['scan','deploy','verify','drift','agent'].forEach(name => {
-    const el = $(`${name}-age`);
-    if (el && _cardMtimes[name]) el.textContent = fmtDataAge(_cardMtimes[name]);
-  });
-}, 1000);
-
-async function safeFetch(path) {
-  try {
-    const r = await fetch(path, { cache: 'no-store' });
-    if (!r.ok) return { __error: `HTTP ${r.status}` };
-    return await r.json();
-  } catch (e) {
-    return { __error: e.message, __networkError: true };
-  }
-}
-
-// Normalise any timestamp string to something Date() can parse.
-// Handles compact "20260803T020245Z" (no dashes/colons) that deploy.sh emits.
-function normaliseTs(ts) {
-  if (!ts) return null;
-  // Already valid ISO: contains dashes or is purely numeric milliseconds
-  if (ts.includes('-') || /^\d{13,}$/.test(ts)) return ts;
-  // Compact basic format YYYYMMDDTHHMMSS[Z] → YYYY-MM-DDTHH:MM:SS[Z]
-  const m = ts.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/);
-  if (m) return `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}${m[7]}`;
-  return ts;
-}
-
-function fmtTs(ts) {
-  if (!ts) return '—';
-  try {
-    const d = new Date(normaliseTs(ts));
-    if (isNaN(d.getTime())) return ts;
-    return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
-      + ' ' + d.toTimeString().slice(0, 5);
-  } catch { return ts; }
-}
-
-function fmtAge(ms) {
-  const s = Math.floor(ms / 1000);
-  if (s < 60)  return `${s}s ago`;
-  const m = Math.floor(s / 60);
-  if (m < 60)  return `${m}m ${s % 60}s ago`;
-  return `${Math.floor(m / 60)}h ${m % 60}m ago`;
-}
-
-// Set pill className + text directly (no outerHTML swap — preserves the
-// element reference between renders).
-// cls: pass | fail | warn | idle
-function setPill(id, cls, label) {
-  const el = $(id);
-  el.className = `pill ${cls}`;
-  el.textContent = label;
-}
-
-function setCardState(id, state) {
-  // state: pass | fail | warn | '' (unknown)
-  const el = $(id);
-  el.classList.remove('state-pass', 'state-fail', 'state-warn');
-  if (state) el.classList.add(`state-${state}`);
-}
-
-function animCount(el, target, ms = 600) {
-  // Respect prefers-reduced-motion: skip tween entirely.
-  const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  if (reduce) { el.textContent = target; el._lastVal = target; return; }
-  // Clamp target to safe integer range — never let a corrupted cache make us
-  // display a negative billion.
-  const safeTarget = Math.max(0, Math.min(999, target | 0));
-  // Read from cached previous value, not live textContent, so stale values
-  // from interrupted tweens don't pollute the start.
-  const start = (typeof el._lastVal === 'number') ? el._lastVal
-              : Math.max(0, Math.min(999, parseInt(el.textContent, 10) || 0));
-  el._lastVal = start;
-  if (start === safeTarget) { el.textContent = safeTarget; return; }
-  // Cancel any in-flight tween on this element before starting a new one.
-  if (el._rafId) cancelAnimationFrame(el._rafId);
-  const t0 = Date.now();
-  const tick = () => {
-    if (document.hidden) { el.textContent = safeTarget; el._lastVal = safeTarget; el._rafId = null; return; }
-    const p = Math.min(1, Math.max(0, (Date.now() - t0) / ms));
-    const e = 1 - Math.pow(1 - p, 3);
-    const v = Math.round(start + (safeTarget - start) * e);
-    el.textContent = v;
-    if (p < 1) {
-      el._rafId = requestAnimationFrame(tick);
-    } else {
-      el.textContent = safeTarget;
-      el._lastVal = safeTarget;
-      el._rafId = null;
-    }
-  };
-  el._rafId = requestAnimationFrame(tick);
-}
-
-// Hide skeleton, show body or empty-state
-function showCard(id, hasData, isEmpty) {
-  const skel  = $(id.replace('card-', 'skel-'));
-  const body  = $(id.replace('card-', 'body-'));
-  const empty = $(id.replace('card-', 'empty-'));
-  if (skel)  skel.hidden  = true;
-  if (body)  body.hidden  = hasData && !isEmpty ? false : true;
-  if (empty) empty.hidden = hasData && !isEmpty ? true  : false;
-}
-
-function escHtml(s) {
-  return String(s)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
-
-// ── sparklines (reads *-history.json, independent of the SSE/poll path
-//    since data-server.py's SSE snapshot only carries *-last.json) ──────
-const HISTORY_TARGETS = {
-  scan:   '/data/tfsec-history.json',
-  deploy: '/data/deploy-history.json',
-  growth: '/data/growth-history.json',
-  verify: '/data/verify-history.json',
-  drift:  '/data/drift-history.json',
-  'scan-azure':   '/data/tfsec-azure-history.json',
-  'growth-azure': '/data/growth-history-azure.json',
-  'verify-azure': '/data/verify-history-azure.json',
-  'drift-azure':  '/data/drift-history-azure.json',
-};
-const HISTORY_POLL_MS = 30_000;
-
-function renderSparkline(svgId, values) {
-  const svg = $(svgId);
-  if (!svg) return;
-  const pts = (values || []).filter(v => typeof v === 'number' && !isNaN(v));
-  if (pts.length < 2) { svg.innerHTML = ''; return; }
-  const w = 100, h = 24, pad = 2;
-  const min = Math.min(...pts), max = Math.max(...pts);
-  const range = max - min || 1;
-  const step = (w - pad * 2) / (pts.length - 1);
-  const coords = pts.map((v, i) => {
-    const x = pad + i * step;
-    const y = pad + (h - pad * 2) * (1 - (v - min) / range);
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
-  });
-  const fillPts = `${pad},${h - pad} ${coords.join(' ')} ${w - pad},${h - pad}`;
-  svg.innerHTML =
-    `<polygon class="spark-fill" points="${fillPts}"></polygon>` +
-    `<polyline class="spark-line" points="${coords.join(' ')}"></polyline>`;
-}
-
-async function fetchHistories() {
-  const entries = await Promise.all(
-    Object.entries(HISTORY_TARGETS).map(async ([key, path]) => [key, await safeFetch(path)])
-  );
-  for (const [key, data] of entries) {
-    if (!data || data.__error || !Array.isArray(data)) continue;
-    const recent = data.slice(-20);
-    let series = null;
-    if (key === 'scan')   series = recent.map(r => (r.counts?.critical || 0) + (r.counts?.high || 0));
-    if (key === 'deploy') series = recent.map(r => Object.keys(r.outputs || {}).length);
-    if (key === 'growth') series = recent.map(r => r.applied_count || 0);
-    if (key === 'verify') series = recent.map(r => (r.total ? r.passed / r.total : 0));
-    if (key === 'drift')  series = recent.map(r => (r.changes || []).filter(c => !(c.actions || []).every(a => a === 'no-op')).length);
-    if (key === 'scan-azure')   series = recent.map(r => (r.counts?.critical || 0) + (r.counts?.high || 0));
-    if (key === 'growth-azure') series = recent.map(r => r.applied_count || 0);
-    if (key === 'verify-azure') series = recent.map(r => (r.total ? r.found / r.total : 0));
-    if (key === 'drift-azure')  series = recent.map(r => (r.changes || []).length);
-    if (series) renderSparkline(`spark-${key}`, series);
-  }
-}
-
-// Independent fetch cycle for the Azure page's 5 real cards (deploy is a
-// static permanent-gap card, not data-driven -- see azure/index.html).
-// Not part of applySnapshot()/the SSE path -- see FETCH_TARGETS_AZURE above.
-async function fetchAllAzure() {
-  const results = await Promise.all(FETCH_TARGETS_AZURE.map(safeFetch));
-  const [scanAzure, growthAzure, verifyAzure, driftAzure, agentAzure] = results;
-  if (results.every(d => d && d.__networkError)) {
-    showToast('Can’t reach dashboard data — retrying…');
-  } else {
-    hideToast();
-  }
-  const renderers = [
-    ['renderScanAzure',   () => renderScanAzure(scanAzure)],
-    ['renderGrowthAzure', () => renderGrowthAzure(growthAzure)],
-    ['renderVerifyAzure', () => renderVerifyAzure(verifyAzure)],
-    ['renderDriftAzure',  () => renderDriftAzure(driftAzure)],
-    ['renderAgentAzure',  () => renderAgentAzure(agentAzure)],
-  ];
-  for (const [name, fn] of renderers) {
-    try { fn(); } catch (e) { console.error(`${name} failed:`, e); }
-  }
-  // Keeps the sync-status dot/text meaningful on the Azure page too --
-  // without this, __latestTs (set only from the AWS path) would stay
-  // null forever here and the header would perpetually show "no data"
-  // even while Azure's own cards are loading fine.
-  updateLatestTs([scanAzure, growthAzure, verifyAzure, driftAzure, agentAzure]);
-  if (liveEl) liveEl.textContent = `Dashboard refreshed at ${fmtTs(new Date().toISOString())}`;
-}
-
-// ── fetch-error toast ──────────────────────────────────────────────────
-let _toastHideTimer = null;
-function showToast(msg) {
-  const t = $('toast'), m = $('toast-msg');
-  if (!t || !m) return;
-  m.textContent = msg;
-  t.hidden = false;
-  clearTimeout(_toastHideTimer);
-  _toastHideTimer = setTimeout(hideToast, 8000);
-}
-function hideToast() { const t = $('toast'); if (t) t.hidden = true; }
-$('toast-dismiss')?.addEventListener('click', hideToast);
-
-// ── staleness ──────────────────────────────────────────────
-let __latestTs = null;
-
-function paintStale() {
-  const dot  = $('sync-dot');
-  const text = $('sync-text');
-  if (!dot || !text) return;
-  if (__latestTs === null) {
-    dot.className = 'dot stale';
-    text.textContent = 'no data';
-    return;
-  }
-  const age = Date.now() - __latestTs;
-  if (age > 5 * 60_000) {
-    dot.className = 'dot dead';
-    text.textContent = `stale ${fmtAge(age)}`;
-  } else if (age > 2 * 60_000) {
-    dot.className = 'dot stale';
-    text.textContent = `synced ${fmtAge(age)}`;
-  } else {
-    dot.className = 'dot';
-    text.textContent = `synced ${fmtAge(age)}`;
-  }
-}
-
-function updateLatestTs(payloads) {
-  let latest = null;
-  for (const d of payloads) {
-    if (!d || d.__error) continue;
-    const ts = d.timestamp
-      || (Array.isArray(d) && d.length ? d[d.length - 1].timestamp : null);
-    if (ts) {
-      const t = Date.parse(normaliseTs(ts));
-      if (!isNaN(t) && (latest === null || t > latest)) latest = t;
-    }
-  }
-  __latestTs = latest;
-  paintStale();
-}
-
-// ── renderers ──────────────────────────────────────────────
-
-// Map resource-type prefix to module name for grouping the findings list.
-// Shared by both clouds' scan cards (renderScanGeneric below).
-const AWS_MODULE_MAP = [
-  ['aws_vpc', 'network'],       ['aws_subnet', 'network'],
-  ['aws_security_group', 'network'], ['aws_flow_log', 'network'],
-  ['aws_s3_bucket', 'storage'], ['aws_dynamodb', 'storage'],
-  ['aws_instance', 'compute'],  ['aws_launch', 'compute'],
-  ['aws_lambda', 'compute'],    ['aws_ecs', 'compute'],    ['aws_eks', 'compute'],
-  ['aws_sqs', 'messaging'],     ['aws_sns', 'messaging'],
-  ['aws_cloudwatch_event', 'messaging'], ['aws_sfn', 'messaging'],
-  ['aws_db_', 'data'],          ['aws_rds', 'data'],
-  ['aws_elasticache', 'data'],  ['aws_msk', 'data'],       ['aws_opensearch', 'data'],
-  ['aws_iam', 'security'],      ['aws_kms', 'security'],
-  ['aws_secretsmanager', 'security'], ['aws_acm', 'security'],
-  ['aws_api_gateway', 'api'],   ['aws_cloudwatch_log', 'api'],
-  ['aws_cloudwatch_metric', 'api'],
-];
-const AZURE_MODULE_MAP = [
-  ['azurerm_resource_group', 'network'], ['azurerm_virtual_network', 'network'],
-  ['azurerm_subnet', 'network'],         ['azurerm_network_security', 'network'],
-  ['azurerm_storage', 'storage'],
-  ['azurerm_key_vault', 'security'],
+const AZURE_MAP = [
+  ['azurerm_resource_group', 'network'], ['azurerm_virtual_network', 'network'], ['azurerm_subnet', 'network'],
+  ['azurerm_network_security', 'network'], ['azurerm_storage', 'storage'], ['azurerm_key_vault', 'security'],
   ['azurerm_linux_virtual_machine', 'compute'], ['azurerm_network_interface', 'compute'],
-  ['azurerm_service_plan', 'compute'],   ['azurerm_linux_function_app', 'compute'],
+  ['azurerm_service_plan', 'compute'], ['azurerm_linux_function_app', 'compute'],
   ['azurerm_kubernetes_cluster', 'compute'], ['tls_private_key', 'compute'],
 ];
-// Most tfsec findings in this repo are attributed at the MODULE level
-// (resource: "module.storage", "module.azure-security", not a specific
-// address) -- confirmed directly against the real pinned binary for both
-// clouds. Handle that shape first; fall back to the resource-type-prefix
-// map for the findings that DO carry a full address (e.g. "aws_db_instance.main").
-function getModule(resource, moduleMap) {
+const CLOUDS = {
+  aws: {
+    key: 'aws', name: 'AWS', emulator: 'floci-core', port: 4566, map: AWS_MAP, hasDeploy: true, live: true,
+    files: { scan: 'tfsec-last', deploy: 'deploy-last', growth: 'growth-last', verify: 'verify-last', drift: 'drift-last', agent: 'agent-actions' },
+    hist: { drift: 'drift-history' },
+  },
+  azure: {
+    key: 'azure', name: 'Azure', emulator: 'floci-az', port: 4577, map: AZURE_MAP, hasDeploy: false, live: false,
+    files: { scan: 'tfsec-azure-last', growth: 'growth-last-azure', verify: 'verify-last-azure', drift: 'drift-last-azure', agent: 'agent-actions-azure' },
+    hist: { drift: 'drift-history-azure' },
+  },
+};
+// Which cards CI refreshes vs. which only change after a local run.
+const ciUpdates = (cfg, kind) => kind === 'scan' || (kind === 'growth' && cfg.key === 'aws');
+
+// ── icons (inline SVG, stroke-based) ────────────────────────
+const P = {
+  shield: '<path d="M12 3 5 6v5c0 4.4 3 8.3 7 10 4-1.7 7-5.6 7-10V6z"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  x: '<path d="M18 6 6 18M6 6l12 12"/>',
+  alert: '<path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>',
+  rocket: '<path d="M4.5 16.5c-1.5 1.3-2 5-2 5s3.7-.5 5-2c.7-.8.7-2.1-.1-2.9a2.2 2.2 0 0 0-2.9-.1z"/><path d="m12 15-3-3a22 22 0 0 1 2-4A12.9 12.9 0 0 1 22 2c0 2.7-.8 7.5-6 11a22 22 0 0 1-4 2z"/><path d="M9 12H4s.6-3 2-4c1.6-1.1 5 0 5 0M12 15v5s3-.6 4-2c1.1-1.6 0-5 0-5"/>',
+  pulse: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
+  box: '<path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/>',
+  git: '<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M6 8.5v3a4 4 0 0 0 4 4h5.5"/>',
+  bot: '<rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4M9 14h.01M15 14h.01"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
+  github: '<path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/>',
+  refresh: '<path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>',
+  play: '<path d="m7 4 13 8-13 8z"/>',
+  ext: '<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>',
+  chevron: '<path d="m6 9 6 6 6-6"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>',
+  cloud: '<path d="M17.5 19a4.5 4.5 0 1 0-1.4-8.8A6 6 0 0 0 4.3 12 3.5 3.5 0 0 0 6 19z"/>',
+};
+const icon = (n, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${P[n] || ''}</svg>`;
+
+// ── helpers ─────────────────────────────────────────────────
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+
+function parseTs(ts) {
+  if (!ts) return null;
+  let s = String(ts);
+  const m = s.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/); // 20260803T061134Z
+  if (m) s = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`;
+  const t = Date.parse(s);
+  return Number.isNaN(t) ? null : t;
+}
+function ago(t) {
+  if (!t) return 'never';
+  const d = Date.now() - t;
+  if (d < 60_000) return 'just now';
+  const units = [['year', 365 * DAY], ['month', 30 * DAY], ['day', DAY], ['hour', 3_600_000], ['minute', 60_000]];
+  for (const [u, ms] of units) if (d >= ms) { const n = Math.floor(d / ms); return `${n} ${u}${n > 1 ? 's' : ''} ago`; }
+  return 'just now';
+}
+const fmtDate = t => t ? new Date(t).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
+const freshness = t => !t ? 'none' : Date.now() - t < 2 * DAY ? 'fresh' : Date.now() - t < 14 * DAY ? 'aging' : 'old';
+const shortAddr = a => String(a || '').replace(/^(module\.[\w-]+\.)+/, '');
+const isErr = d => !d || d.__error || d.__networkError;
+
+function category(resource, map) {
   if (!resource) return 'other';
-  const modMatch = resource.match(/^module\.(azure-)?([a-z]+)/);
-  if (modMatch) return modMatch[2];
-  const map = moduleMap || AWS_MODULE_MAP;
-  const entry = map.find(([prefix]) => resource.startsWith(prefix));
-  return entry ? entry[1] : 'other';
+  const mm = resource.match(/^module\.(?:azure-)?([a-z]+)/);
+  if (mm) return mm[1];
+  const e = map.find(([p]) => resource.startsWith(p));
+  return e ? e[1] : 'other';
 }
 
-// Generic scan-card renderer -- drives both AWS's and Azure's scan cards.
-// ids: { card, pill, cntCritical, cntHigh, cntMedium, cntLow, cntIgnored,
-//        ts, findingsList, findingsCount }
-function renderScanGeneric(d, ids, moduleMap) {
-  if (!d || d.__error) {
-    setPill(ids.pill, 'idle', '—');
-    showCard(ids.card, true, true);
-    $(ids.findingsList).innerHTML = '<div class="empty-state">No scan data yet.</div>';
-    $(ids.findingsCount).textContent = '0 total';
-    return;
-  }
-
-  const c    = d.counts || {};
-  const crit = c.critical || 0, high = c.high || 0,
-        med  = c.medium   || 0, low  = c.low  || 0, ign = c.ignored || 0;
-  const gate = d.gate || 'UNKNOWN';
-  const pass = gate === 'PASS';
-
-  // Pill shows gate + finding count so PASS is honest about what’s underneath.
-  // PASS · 3 medium  >  PASS  (when medium findings exist)
-  // PASS · clean     >  PASS  (when zero findings)
-  const findings = d.findings || d.results || [];
-  const nonLow = findings.filter(r => {
-    const s = (r.severity || '').toUpperCase();
-    return s !== 'LOW' && s !== 'INFO' && s !== 'IGNORED';
-  }).length;
-  const pillLabel = pass
-    ? (nonLow > 0 ? `PASS · ${nonLow}` : 'PASS · clean')
-    : gate;
-
-  setPill(ids.pill, pass ? 'pass' : 'fail', pillLabel);
-  setCardState(ids.card, pass ? 'pass' : 'fail');
-  showCard(ids.card, true, false);
-
-  // Gate banner headline/counts -- optional fields, only present on the
-  // scan card's ids object (the banner that replaced the old scan card).
-  if (ids.headline) $(ids.headline).textContent = pass ? 'Gate passing' : 'Gate failing';
-  if (ids.counts) $(ids.counts).textContent = `${crit} critical · ${high} high · ${med} medium · ${low} low`;
-
-  animCount($(ids.cntCritical), crit);
-  animCount($(ids.cntHigh),     high);
-  animCount($(ids.cntMedium),   med);
-  animCount($(ids.cntLow),      low);
-  animCount($(ids.cntIgnored),  ign);
-
-  $(ids.ts).textContent = fmtTs(d.timestamp);
-
-  // findings list
-  // JSON key is "findings" (not "results"); findings have no "ignored" field
-  $(ids.findingsCount).textContent = `${findings.length} total`;
-  // Scope to THIS card's own findings-wrap, not a global querySelector —
-  // there are now two .findings-wrap elements on the page (AWS + Azure).
-  const findingsWrap = $(ids.findingsList).closest('.findings-wrap');
-  if (findingsWrap) findingsWrap.classList.toggle('is-empty', findings.length === 0);
-
-  if (findings.length === 0) {
-    $(ids.findingsList).innerHTML = '<div class="empty-state">No open findings \u2014 gate is clean.</div>';
-    return;
-  }
-
-  // Flat list, sorted CRITICAL/HIGH first, then MEDIUM, then LOW (and
-  // anything else -- INFO/IGNORED -- alongside LOW). Replaces the old
-  // per-module grouping: severity is the thing worth scanning for first.
-  const SEV_RANK = { CRITICAL: 0, HIGH: 0, MEDIUM: 1, LOW: 2 };
-  const sorted = findings.slice(0, 30).slice().sort((a, b) => {
-    const ra = SEV_RANK[(a.severity || '').toUpperCase()] ?? 2;
-    const rb = SEV_RANK[(b.severity || '').toUpperCase()] ?? 2;
-    return ra - rb;
-  });
-
-  $(ids.findingsList).innerHTML = sorted.map(r => {
-    const sev    = (r.severity || 'low').toLowerCase();
-    const bCls   = sev === 'critical' ? 'crit' : sev;
-    const isLow  = (SEV_RANK[(r.severity || '').toUpperCase()] ?? 2) === 2;
-    const mod    = getModule(r.resource || '', moduleMap);
-    const detail = `${r.rule_id || ''} · ${r.resource || ''}`;
-    return `<div class="finding-row${isLow ? ' is-low' : ''}" title="${escHtml(detail)}">
-        <span class="sev-badge ${bCls}">${r.severity}</span>
-        <span class="finding-desc">${escHtml(r.description || '')}</span>
-        <span class="finding-module">${escHtml(mod)}</span>
-      </div>`;
-  }).join('');
+async function getJSON(name) {
+  try {
+    const r = await fetch(`/data/${name}.json`, { cache: 'no-store' });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch { return { __networkError: true }; }
+}
+async function loadCloud(cfg) {
+  const keys = Object.keys(cfg.files);
+  const vals = await Promise.all(keys.map(k => getJSON(cfg.files[k])));
+  const out = Object.fromEntries(keys.map((k, i) => [k, vals[i]]));
+  out.driftHist = await getJSON(cfg.hist.drift);
+  return out;
 }
 
-const SCAN_IDS = {
-  card: 'card-scan', pill: 'pill-scan',
-  cntCritical: 'cnt-critical', cntHigh: 'cnt-high', cntMedium: 'cnt-medium',
-  cntLow: 'cnt-low', cntIgnored: 'cnt-ignored',
-  ts: 'scan-ts', findingsList: 'findings-list', findingsCount: 'findings-count',
-  headline: 'gate-banner-headline', counts: 'gate-banner-counts',
-};
-const SCAN_AZURE_IDS = {
-  card: 'card-scan-azure', pill: 'pill-scan-azure',
-  cntCritical: 'cnt-critical-azure', cntHigh: 'cnt-high-azure', cntMedium: 'cnt-medium-azure',
-  cntLow: 'cnt-low-azure', cntIgnored: 'cnt-ignored-azure',
-  ts: 'scan-azure-ts', findingsList: 'findings-list-azure', findingsCount: 'findings-count-azure',
-  headline: 'gate-banner-headline-azure', counts: 'gate-banner-counts-azure',
-};
-
-function renderScan(d) { renderScanGeneric(d, SCAN_IDS, AWS_MODULE_MAP); }
-function renderScanAzure(d) { renderScanGeneric(d, SCAN_AZURE_IDS, AZURE_MODULE_MAP); }
-
-// growth-last*.json: {timestamp, status, next_target, total_queued,
-// applied_count, error?} -- written by scripts/grow-stack.sh /
-// grow-stack-azure.sh. AWS's growth card has no committed data file as
-// of this build (grow-stack.sh + its scheduled CI job exist, but nothing
-// has synced real output to dashboard/public/data/growth-last.json yet)
-// -- it renders the same empty-state as any other never-run card until
-// that happens; seeding real data is a separate concern from this UI.
-// ids: { card, pill, progress, next, ts }
-function renderGrowthGeneric(d, ids) {
-  if (!d || d.__error) {
-    setPill(ids.pill, 'idle', '—');
-    showCard(ids.card, true, true);
-    return;
-  }
-
-  const status = d.status || 'unknown';
-  const PILL_BY_STATUS = {
-    applied:   ['pass', 'GROWING'],
-    complete:  ['clean', 'COMPLETE'],
-    failed:    ['fail', 'FAILED'],
-    timed_out: ['warn', 'TIMED OUT'],
-    stalled_known_issue: ['na', 'KNOWN ISSUE'],
+// ── derived "plain English" state ───────────────────────────
+function gateState(scan) {
+  if (isErr(scan) || !scan.counts) return { state: 'unknown', title: 'No scan yet', text: 'Run scripts/scan.sh or wait for the next CI run.' };
+  const c = scan.counts, blocking = (c.critical || 0) + (c.high || 0);
+  const minor = (c.medium || 0) + (c.low || 0);
+  const pass = (scan.gate || '').toUpperCase() === 'PASS' && blocking === 0;
+  if (pass) return {
+    state: 'pass', blocking, minor,
+    title: 'Secure — ready to deploy',
+    text: minor ? `No blocking issues. ${plural(minor, 'minor finding')} to review when convenient.` : 'No security findings at all.',
   };
-  const byStatus = PILL_BY_STATUS[status] || ['idle', status.toUpperCase()];
-  const pillCls = byStatus[0], pillLabel = byStatus[1];
-  setPill(ids.pill, pillCls, pillLabel);
-  setCardState(ids.card, (pillCls === 'pass' || pillCls === 'clean') ? 'pass'
-    : pillCls === 'fail' ? 'fail'
-    : pillCls === 'na' ? ''
-    : 'warn');
-  showCard(ids.card, true, false);
-
-  const total = d.total_queued ?? '?';
-  const applied = d.applied_count ?? '?';
-  $(ids.progress).textContent = `${applied} / ${total}`;
-  $(ids.next).textContent = d.next_target || '(queue complete)';
-  $(ids.ts).textContent = fmtTs(d.timestamp);
-
-  // Thin progress-bar fill on the quiet growth tile -- additive, doesn't
-  // touch anything the pill/border-state logic above already computed.
-  if (ids.bar) {
-    const pct = (typeof total === 'number' && total > 0 && typeof applied === 'number')
-      ? Math.max(0, Math.min(100, (applied / total) * 100)) : 0;
-    $(ids.bar).style.width = `${pct}%`;
-  }
+  const top = (scan.findings || []).find(f => ['CRITICAL', 'HIGH'].includes(f.severity));
+  return {
+    state: 'fail', blocking, minor, top,
+    title: `Blocked — ${plural(blocking, 'issue')} must be fixed`,
+    text: top ? `${top.description}` : 'HIGH or CRITICAL findings stop the deploy.',
+  };
 }
 
-const GROWTH_IDS = {
-  card: 'card-growth', pill: 'pill-growth',
-  progress: 'growth-progress', next: 'growth-next', ts: 'growth-ts',
-  bar: 'growth-bar-fill',
+const DRIFT_TEXT = {
+  no_drift: ['ok', 'In sync', 'The emulator matches the Terraform code.'],
+  safe: ['warn', 'Safe drift', 'Small differences the agent is allowed to fix automatically.'],
+  destructive: ['bad', 'Needs review', 'Fixing this would delete and recreate resources, so it waits for a human.'],
+  security_only: ['warn', 'Frozen', 'Security-related changes are frozen until the gate passes.'],
 };
-const GROWTH_AZURE_IDS = {
-  card: 'card-growth-azure', pill: 'pill-growth-azure',
-  progress: 'growth-azure-progress', next: 'growth-azure-next', ts: 'growth-azure-ts',
-  bar: 'growth-azure-bar-fill',
-};
-function renderGrowth(d) { renderGrowthGeneric(d, GROWTH_IDS); }
-function renderGrowthAzure(d) { renderGrowthGeneric(d, GROWTH_AZURE_IDS); }
-
-function renderDeploy(d) {
-  const cardId = 'card-deploy';
-  if (!d || d.__error) {
-    setPill('pill-deploy', 'idle', '—');
-    showCard(cardId, true, true);
-    return;
+function friendlyAgent(e) {
+  const r = e.reason || '';
+  const k = `${e.kind}.${e.action}`;
+  if (k === 'action.apply_drift') return ['ok', 'Fixed drift automatically', 'Applied a safe change with terraform apply.'];
+  if (k === 'action.restart_container') return ['ok', 'Restarted the emulator', 'The emulator had stopped; the agent brought it back.'];
+  if (k === 'no_action.restart_container') return ['warn', 'Emulator was stopped', 'Detected the emulator was not running.'];
+  if (k === 'no_action.apply_drift') {
+    if (/known_issue/.test(r)) return ['info', 'Skipped a known limitation', 'The drift is a documented emulator gap, so it is ignored on purpose.'];
+    if (/destructive/.test(r)) return ['warn', 'Held a change for review', 'The fix would delete resources — the agent may only apply safe changes.'];
+    if (/FROZEN/.test(r)) return ['warn', 'Frozen by the security gate', 'No changes are applied while the gate is failing.'];
+    return ['info', 'Decided not to act', r];
   }
-
-  // deploy-last.json schema: {timestamp, endpoint, outputs:{…}, state_snapshot,
-  // pages_url, pages_deploy_at}  — no "status" or "resources_created" fields.
-  // Infer success from presence of outputs keys.
-  const outputKeys = Object.keys(d.outputs || {});
-  const ok = outputKeys.length > 0;
-  setPill('pill-deploy', ok ? 'pass' : 'fail', ok ? 'PASS' : 'FAIL');
-  setCardState(cardId, ok ? 'pass' : 'fail');
-  showCard(cardId, true, false);
-
-  $('dep-endpoint').textContent  = d.endpoint || '—';
-  $('dep-endpoint').title        = d.endpoint || '';  // hover shows full URL
-  // Bare number -- the quiet tile's "big number" treatment supplies the
-  // "outputs" unit as a static label beside it, not part of this text.
-  $('dep-resources').textContent = outputKeys.length ? String(outputKeys.length) : '—';
-  $('dep-gate').textContent = d.pages_url ? 'synced' : 'local only';
-  $('dep-gate').title = d.pages_url || '';
-  $('dep-ts').textContent   = fmtTs(d.timestamp);
+  return ['info', `${e.kind} · ${e.action}`, r];
+}
+function changeKind(actions) {
+  const a = actions || [];
+  if (a.includes('delete') && a.includes('create')) return ['bad', 'replace'];
+  if (a.includes('delete')) return ['bad', 'delete'];
+  if (a.includes('create')) return ['info', 'create'];
+  if (a.includes('update')) return ['warn', 'update'];
+  return ['muted', a.join('/') || 'no-op'];
 }
 
-function renderVerify(d) {
-  const cardId = 'card-verify';
-  if (!d || d.__error) {
-    setPill('pill-verify', 'idle', '—');
-    showCard(cardId, true, true);
-    return;
-  }
-
-  const ok      = d.all_passed === true;
-  const pillCls = ok ? 'pass' : (d.all_passed === false ? 'fail' : 'warn');
-  setPill('pill-verify', pillCls, ok ? 'PASS' : 'FAIL');
-  setCardState(cardId, ok ? 'pass' : 'fail');
-  showCard(cardId, true, false);
-
-  $('ver-endpoint').textContent = d.endpoint || '—';
-  $('ver-passed').textContent   = `${d.passed ?? '?'} / ${d.total ?? '?'}`;
-  $('ver-detail').textContent   = ok ? 'all resources reachable' : 'check verify-last.json';
-  $('ver-ts').textContent       = fmtTs(d.timestamp);
+// ── UI pieces ───────────────────────────────────────────────
+function ring(value, total, tone = 'brand', label = '') {
+  const pct = total ? Math.max(0, Math.min(1, value / total)) : 0;
+  const C = 2 * Math.PI * 26;
+  return `<div class="ring ring--${tone}" role="img" aria-label="${esc(label || `${value} of ${total}`)}">
+    <svg viewBox="0 0 64 64"><circle class="ring-bg" cx="32" cy="32" r="26"/>
+      <circle class="ring-fg" cx="32" cy="32" r="26" stroke-dasharray="${(pct * C).toFixed(1)} ${C.toFixed(1)}" transform="rotate(-90 32 32)"/></svg>
+    <span class="ring-txt">${Math.round(pct * 100)}<small>%</small></span></div>`;
+}
+function freshTag(t, src) {
+  const f = freshness(t);
+  const srcTxt = src === 'ci' ? 'updated by CI' : 'from last local run';
+  return `<span class="fresh fresh--${f}" title="${esc(fmtDate(t))}"><i></i>${t ? `Updated ${ago(t)}` : 'No data yet'} · ${srcTxt}</span>`;
+}
+function runBtn(cfg, name) {
+  if (!IS_LOCAL || !cfg.live || !['scan', 'verify', 'drift', 'deploy'].includes(name)) return '';
+  return `<button class="btn btn--ghost btn--sm" data-run="${name}">${icon('play')} Run</button>`;
+}
+function card({ id, ic, title, sub, body, t, src, cfg, run, wide, tone, nofoot }) {
+  return `<article class="card ${wide ? 'card--wide' : ''} ${tone ? `card--${tone}` : ''}" id="${id}">
+    <header class="card-h"><span class="card-ic">${icon(ic)}</span>
+      <div><h3>${title}</h3><p class="muted">${sub}</p></div></header>
+    <div class="card-b">${body}</div>
+    ${nofoot ? '' : `<footer class="card-f">${freshTag(t, src)}${run ? runBtn(cfg, run) : ''}</footer>`}
+  </article>`;
+}
+function empty(msg, cmd) {
+  return `<div class="empty">${icon('info')}<span>${msg}${cmd ? ` Run <code>${esc(cmd)}</code>.` : ''}</span></div>`;
 }
 
-// verify-last-azure.json: {timestamp, endpoint, total, found, not_found,
-// timed_out, check_error, not_applicable, stuck, unexpected_issues,
-// all_expected_healthy, results}. Deliberately NOT reusing renderVerify's
-// logic -- full parity means most resources are expected to be
-// not_found/check_error/stuck (documented known_issue gaps), so "healthy"
-// here means "zero UNEXPECTED issues", not "everything found" the way
-// AWS's all_passed does.
-function renderVerifyAzure(d) {
-  const cardId = 'card-verify-azure';
-  if (!d || d.__error) {
-    setPill('pill-verify-azure', 'idle', '—');
-    showCard(cardId, true, true);
-    return;
-  }
-
-  const ok = d.all_expected_healthy === true;
-  setPill('pill-verify-azure', ok ? 'pass' : 'warn', ok ? 'PASS' : `${d.unexpected_issues ?? '?'} unexpected`);
-  setCardState(cardId, ok ? 'pass' : 'warn');
-  showCard(cardId, true, false);
-
-  const knownGaps = (d.results || []).filter(r => r.known_issue).length;
-  $('ver-azure-found').textContent      = `${d.found ?? '?'} / ${d.total ?? '?'}`;
-  // Bare number -- the quiet tile's context line supplies "known/excluded"
-  // and "unexpected" as static labels, not part of this text.
-  $('ver-azure-known').textContent      = String(knownGaps);
-  $('ver-azure-unexpected').textContent = String(d.unexpected_issues ?? '?');
-  $('ver-azure-ts').textContent         = fmtTs(d.timestamp);
+// ── topbar / footer ─────────────────────────────────────────
+function renderTopbar() {
+  const nav = [['overview', '/', 'Overview'], ['aws', '/aws/', 'AWS'], ['azure', '/azure/', 'Azure']]
+    .map(([k, h, l]) => `<a href="${h}" class="${PAGE === k ? 'active' : ''}" ${PAGE === k ? 'aria-current="page"' : ''}>${l}</a>`).join('');
+  const theme = document.documentElement.dataset.theme;
+  $('#topbar').innerHTML = `<div class="wrap topbar-in">
+    <a class="brand" href="/">${icon('shield', 'brand-ic')}<span>IaC Security Gate <b>Lab</b></span></a>
+    <nav class="tabs" aria-label="Pages">${nav}</nav>
+    <div class="top-actions">
+      <button class="chip" id="sync" title="Refresh now">${icon('refresh')}<span id="sync-txt">Loading…</span></button>
+      ${IS_LOCAL ? `<span class="chip chip--live" id="live-badge" hidden>● Live</span>
+        <button class="btn btn--primary btn--sm" id="trigger">${icon('play')} Run pipeline</button>` : ''}
+      <button class="icon-btn" id="theme" aria-label="Switch to ${theme === 'dark' ? 'light' : 'dark'} theme">${icon(theme === 'dark' ? 'sun' : 'moon')}</button>
+      <a class="icon-btn" href="${REPO}" target="_blank" rel="noopener" aria-label="GitHub repository">${icon('github')}</a>
+    </div></div>`;
+  $('#theme').onclick = () => {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem('dash.theme', next); } catch {}
+    renderTopbar(); paintSync();
+  };
+  $('#sync').onclick = () => refresh(true);
+  const tr = $('#trigger');
+  if (tr) tr.onclick = () => runAction(tr, '/trigger', 'Pipeline triggered');
+}
+function renderFoot() {
+  $('#foot').innerHTML = `<p>Terraform must pass a <b>tfsec</b> security gate before it is applied — and only ever to local
+    <a href="https://floci.io" target="_blank" rel="noopener">floci</a> emulators. No real cloud, no cost.</p>
+    <p class="muted"><a href="${REPO}" target="_blank" rel="noopener">GitHub</a> · <a href="${REPO}/blob/main/CONTEXT.md" target="_blank" rel="noopener">Architecture</a> · MIT licence</p>`;
+}
+let lastCiTs = null;
+function paintSync() {
+  const el = $('#sync-txt'); if (!el) return;
+  const f = freshness(lastCiTs);
+  el.textContent = lastCiTs ? `Data ${ago(lastCiTs)}` : 'No data';
+  $('#sync').className = `chip chip--${f}`;
+  $('#sync').title = lastCiTs ? `Latest CI data: ${fmtDate(lastCiTs)} — click to refresh` : 'Refresh';
 }
 
-// ids: { card, pill, class, count, ts, changes, pending? }
-// `pending` is Azure-only (drift-check-azure.sh's pending_growth array --
-// AWS's drift-check.sh has no equivalent concept, see its header comment).
-function renderDriftGeneric(d, ids) {
-  if (!d || d.__error || d.result === undefined) {
-    setPill(ids.pill, 'idle', '—');
-    showCard(ids.card, true, true);
-    return;
-  }
+// ── cloud page ──────────────────────────────────────────────
+const ui = { sev: 'ALL', q: '' };
 
-  const cls   = d.classification || 'unknown';
-  const clean = d.result === 'no_drift';
-  // Color logic:
-  //   pass  - clean / no drift (green)
-  //   warn  - drift detected but agent is still able to reason about it
-  //           (safe = could auto-fix, destructive = held back, security_only = blocked)
-  //   fail  - reserved for HTTP-level failures, not policy decisions
-  const pillCls = clean ? 'clean'
-    : cls === 'destructive'   ? 'destructive'
-    : cls === 'security_only' ? 'warn'
-    : cls === 'safe'          ? 'drift'
-    : 'warn';
-  const pillLabel = clean ? 'CLEAN'
-    : cls === 'safe'           ? 'DRIFT · safe'
-    : cls === 'destructive'    ? 'HELD · destructive'
-    : cls === 'security_only'  ? 'FROZEN · security'
-    : 'DRIFT';
-
-  setPill(ids.pill, pillCls, pillLabel);
-  setCardState(ids.card, clean ? 'pass' : cls === 'destructive' ? 'fail' : 'warn');
-  showCard(ids.card, true, false);
-
-  $(ids.class).textContent = `classification: ${cls}`;
-  $(ids.ts).textContent    = fmtTs(d.timestamp);
-
-  // AWS's raw changes can include no-ops; Azure's drift-check-azure.sh
-  // already excludes them (and pending_growth separately) -- filtering
-  // here is a no-op for Azure's already-clean array, harmless either way.
-  const changes = (d.changes || []).filter(c => !(c.actions || []).every(a => a === 'no-op'));
-  $(ids.count).textContent = `${changes.length} change${changes.length === 1 ? '' : 's'}`;
-
-  if (ids.pending) {
-    const pending = d.pending_growth || [];
-    $(ids.pending).textContent = pending.length
-      ? `${pending.length} resource${pending.length === 1 ? '' : 's'} (not drift)` : '0';
-  }
-
-  $(ids.changes).innerHTML = changes.length === 0
-    ? '<div class="drift-row"><span class="drift-address" style="color:var(--text-muted);font-style:italic">no-op across all resources</span></div>'
-    : changes.slice(0, 20).map(c => {
-        const acts = (c.actions || []).join('|');
-        // Amber/warn for delete/create (destructive change); idle for update/no-op.
-        const aCls = acts.includes('delete') || acts.includes('create') ? 'warn'
-                  : 'idle';
-        return `<div class="drift-row">
-          <span class="pill ${aCls}">${escHtml(acts)}</span>
-          <span class="drift-address" title="${escHtml(c.address || '')}">${escHtml(c.address || '')}</span>
-        </div>`;
-      }).join('');
+function heroHTML(cfg, d) {
+  const g = gateState(d.scan);
+  const t = parseTs(d.scan?.timestamp);
+  const ic = g.state === 'pass' ? 'check' : g.state === 'fail' ? 'x' : 'info';
+  const fix = g.top ? `<a class="btn btn--light" href="https://avd.aquasec.com/misconfig/${esc(g.top.rule_id.toLowerCase())}" target="_blank" rel="noopener">How to fix ${icon('ext')}</a>` : '';
+  return `<section class="hero hero--${g.state}" aria-labelledby="hero-t">
+    <div class="hero-ic">${icon(ic)}</div>
+    <div class="hero-main">
+      <p class="eyebrow">${cfg.name} · security gate</p>
+      <h1 id="hero-t">${esc(g.title)}</h1>
+      <p class="hero-txt">${esc(g.text)}</p>
+      <div class="hero-actions"><a class="btn btn--light" href="#findings">View findings ${icon('arrow')}</a>${fix}${runBtn(cfg, 'scan')}</div>
+    </div>
+    <div class="hero-meta">${freshTag(t, 'ci')}</div>
+  </section>`;
 }
-
-const DRIFT_IDS = {
-  card: 'card-drift', pill: 'pill-drift', class: 'drift-class',
-  count: 'drift-count', ts: 'drift-ts', changes: 'drift-changes',
-};
-const DRIFT_AZURE_IDS = {
-  card: 'card-drift-azure', pill: 'pill-drift-azure', class: 'drift-azure-class',
-  count: 'drift-azure-count', ts: 'drift-azure-ts', changes: 'drift-azure-changes',
-  pending: 'drift-azure-pending',
-};
-function renderDrift(d) { renderDriftGeneric(d, DRIFT_IDS); }
-function renderDriftAzure(d) { renderDriftGeneric(d, DRIFT_AZURE_IDS); }
-
-// ids: { card, pill, list, heartbeat, empty }
-function renderAgentGeneric(d, ids) {
-  const arr = Array.isArray(d) ? d : [];
-
-  if (!d || d.__error || !Array.isArray(d)) {
-    setPill(ids.pill, 'idle', 'IDLE');
-    // Show real error in empty-state instead of leaving skeleton up
-    const emptyEl = $(ids.empty);
-    if (emptyEl && d && d.__error) {
-      emptyEl.innerHTML = `Could not load agent data: <code>${escHtml(d.__error)}</code>`;
-    }
-    showCard(ids.card, true, true);
-    return;
-  }
-
-  // Deduplicate consecutive identical reasons so <n> identical rows don't
-  // visually flood the card. Keep the most recent; collapse the rest into one
-  // summary row.
-  const events  = arr.filter(e => e.kind !== 'heartbeat').slice(-5).reverse();
-  const deduped = [];
-  for (const e of events) {
-    const prev = deduped[deduped.length - 1];
-    if (prev && prev.kind === e.kind && prev.action === e.action
-             && prev.reason === e.reason) {
-      prev._count = (prev._count || 1) + 1;
-    } else {
-      deduped.push({ ...e, _count: 1 });
-    }
-  }
-  const lastHb  = arr.filter(e => e.kind === 'heartbeat').pop() || null;
-  const lastEvt = arr.slice().reverse().find(e => e.kind !== 'heartbeat');
-
-  // Distinguish 3 states:
-  //   IDLE     — no events at all (loop never started)
-  //   WATCHING — loop is running but last event was no_action (the common case
-  //             when the agent decides to stand down)
-  //   ACTIVE   — last event was a real action (restart / apply_drift)
-  //   FROZEN   — tfsec gate is holding the agent back
-  let pillCls = 'idle', pillLabel = 'IDLE';
-  if (lastEvt) {
-    if ((lastEvt.reason || '').includes('FROZEN')) { pillCls = 'warn'; pillLabel = 'FROZEN'; }
-    else if (lastEvt.kind === 'action')             { pillCls = 'pass'; pillLabel = 'ACTIVE'; }
-    else if (lastEvt.kind === 'no_action')          { pillCls = 'idle'; pillLabel = 'WATCHING'; }
-  }
-
-  setPill(ids.pill, pillCls, pillLabel);
-  setCardState(ids.card, pillCls === 'fail' ? 'fail' : pillCls === 'warn' ? 'warn' : 'pass');
-  showCard(ids.card, true, false);
-
-  $(ids.list).innerHTML = deduped.map(e => {
-    const kindCls = (e.reason || '').includes('FROZEN') ? 'frozen' : (e.kind || 'no_action');
-    const countTxt = e._count > 1 ? ` <span class="act-count">×${e._count}</span>` : '';
-    const reasonHtml = e.reason
-      ? `<div class="act-reason" title="${escHtml(e.reason)}">${escHtml(e.reason)}</div>`
-      : '';
-    return `<div class="agent-row ${e.kind}">
-      <div class="agent-row-head">
-        <span class="act-kind ${kindCls}">${e.kind}.${e.action || '—'}${countTxt}</span>
-        <span class="list-ts">${fmtTs(e.timestamp)}</span>
-      </div>
-      ${reasonHtml}
-    </div>`;
-  }).join('');
-
-  $(ids.heartbeat).textContent = lastHb ? fmtTs(lastHb.timestamp) : '—';
+function sevTilesHTML(scan) {
+  const c = (!isErr(scan) && scan.counts) || {};
+  const tiles = [['CRITICAL', 'Critical', 'Blocks deploy'], ['HIGH', 'High', 'Blocks deploy'], ['MEDIUM', 'Medium', 'Review soon'], ['LOW', 'Low', 'Nice to fix']];
+  return `<div class="sev-grid">${tiles.map(([k, l, h]) => {
+    const n = c[k.toLowerCase()] || 0;
+    return `<button class="sev sev--${k.toLowerCase()} ${n ? '' : 'sev--zero'}" data-sev="${k}" aria-label="${n} ${l} findings — show in list">
+      <span class="sev-n">${n}</span><span class="sev-l">${l}</span><span class="sev-h">${h}</span></button>`;
+  }).join('')}</div>`;
 }
-
-const AGENT_IDS = {
-  card: 'card-agent', pill: 'pill-agent', list: 'agent-list',
-  heartbeat: 'agent-heartbeat', empty: 'empty-agent',
-};
-const AGENT_AZURE_IDS = {
-  card: 'card-agent-azure', pill: 'pill-agent-azure', list: 'agent-azure-list',
-  heartbeat: 'agent-azure-heartbeat', empty: 'empty-agent-azure',
-};
-function renderAgent(d) { renderAgentGeneric(d, AGENT_IDS); }
-function renderAgentAzure(d) { renderAgentGeneric(d, AGENT_AZURE_IDS); }
-
-// ── refresh ────────────────────────────────────────────────
-async function fetchAll() {
-  const results = await Promise.all(FETCH_TARGETS.map(safeFetch));
-  const [scan, deploy, growth, verify, drift, agent] = results;
-  if (results.every(d => d && d.__networkError)) {
-    showToast('Can’t reach dashboard data — retrying…');
+function growthCard(cfg, g) {
+  const t = parseTs(g?.timestamp);
+  let body;
+  if (isErr(g) || g.total_queued === undefined) body = empty('No rollout data yet.', 'scripts/grow-stack.sh');
+  else {
+    const done = g.status === 'complete';
+    const n = done ? g.total_queued : g.applied_count || 0;
+    body = `<div class="metric">${ring(n, g.total_queued, 'brand', `${n} of ${g.total_queued} resources rolled out`)}
+      <div><div class="big">${n}<span> / ${g.total_queued}</span></div><p class="muted">resources created in the emulator</p>
+      ${done ? '<p class="ok-txt">Rollout complete 🎉</p>' : `<p class="small">Next: <code title="${esc(g.next_target)}">${esc(shortAddr(g.next_target))}</code></p>`}</div></div>`;
+  }
+  const ci = ciUpdates(cfg, 'growth');
+  return card({ id: 'c-growth', ic: 'rocket', title: 'Rollout progress',
+    sub: ci ? 'CI adds one resource per run, safely and in order.' : 'Resources are added one at a time, safely and in order.',
+    body, t, src: ci ? 'ci' : 'local' });
+}
+function verifyCard(cfg, v) {
+  const t = parseTs(v?.timestamp);
+  let body, tone;
+  if (isErr(v) || v.total === undefined) body = empty('No health check yet.', `scripts/verify${cfg.key === 'azure' ? '-azure' : ''}.sh`);
+  else if (cfg.key === 'aws') {
+    const ok = v.all_passed;
+    tone = ok ? '' : 'warn';
+    body = `<div class="metric">${ring(v.passed, v.total, ok ? 'ok' : 'warn')}
+      <div><div class="big">${v.passed}<span> / ${v.total}</span></div>
+      <p class="muted">${ok ? 'All checked resources respond' : `${v.total - v.passed} resource(s) not reachable`}</p></div></div>`;
   } else {
-    hideToast();
+    const issues = v.unexpected_issues || 0, known = (v.results || []).filter(r => r.known_issue).length;
+    tone = issues ? 'warn' : '';
+    body = `<div class="metric">${ring(v.found, v.total, issues ? 'warn' : 'ok')}
+      <div><div class="big">${v.found}<span> / ${v.total}</span></div><p class="muted">resources found in the emulator</p>
+      <p class="small">${issues ? `<span class="tag tag--warn">${plural(issues, 'unexpected issue')}</span> ` : ''}${known > 0 ? `<span class="tag">${known} known emulator gaps</span>` : ''}</p></div></div>`;
   }
-  applySnapshot({ scan, deploy, growth, verify, drift, agent, _running: {}, _ts: Date.now() });
+  return card({ id: 'c-verify', ic: 'pulse', title: 'Health check', sub: 'Calls the cloud API directly to confirm resources really exist.', body, t, src: 'local', cfg, run: 'verify', tone });
 }
-
-// Announce refreshes to screen readers via a polite live region.
-const liveEl = $('aria-live');
-async function fetchAllAndAnnounce() {
-  await fetchAll();
-  if (liveEl) liveEl.textContent = `Dashboard refreshed at ${fmtTs(new Date().toISOString())}`;
+function deployCard(cfg, dep) {
+  if (!cfg.hasDeploy) {
+    return card({ id: 'c-deploy', ic: 'box', title: 'Deployment', sub: 'How Azure resources are created.',
+      body: `<p class="note">${icon('info')} Azure has no one-shot deploy — resources are created step by step by the rollout above.</p>`, nofoot: true });
+  }
+  const t = parseTs(dep?.timestamp);
+  let body;
+  if (isErr(dep) || !dep.outputs) body = empty('Not deployed yet.', 'scripts/deploy.sh');
+  else {
+    const outs = Object.entries(dep.outputs);
+    body = `<div class="kv">${outs.slice(0, 5).map(([k, v]) => `<div><span>${esc(k.replace(/_/g, ' '))}</span><code title="${esc(v.value)}">${esc(String(v.value).split(':').pop())}</code></div>`).join('')}</div>`;
+  }
+  return card({ id: 'c-deploy', ic: 'box', title: 'Last deployment', sub: 'Key values Terraform reported after the last full deploy.', body, t, src: 'local', cfg, run: 'deploy' });
 }
-
-// ── Live mode via SSE (data-server.py) ────────────────────
-// Tries to connect to the local data-server SSE endpoint.
-// If the server is not running, falls back to file polling.
-let _sseActive   = false;
-let _pollTimer   = null;
-let _modeEl      = $('live-mode-badge'); // optional badge element
-
-function applySnapshot(snap) {
-  // Update mtimes for the live age ticker
-  const mtimes = snap._mtimes || {};
-  ['scan','deploy','verify','drift','agent'].forEach(name => {
-    if (mtimes[name]) _cardMtimes[name] = mtimes[name];
-  });
-
-  // snap = { scan, deploy, growth, verify, drift, agent, _running, _ts }
-  const renderers = [
-    ['scan',   renderScan,   snap.scan],
-    ['deploy', renderDeploy, snap.deploy],
-    ['growth', renderGrowth, snap.growth],
-    ['verify', renderVerify, snap.verify],
-    ['drift',  renderDrift,  snap.drift],
-    ['agent',  renderAgent,  snap.agent],
-  ];
-  for (const [name, fn, data] of renderers) {
-    try { fn(data); }
-    catch (e) {
-      console.error(`render${name} failed:`, e);
-      try {
-        const pillEl = $(`pill-${name}`);
-        if (pillEl) setPill(`pill-${name}`, 'fail', 'ERROR');
-        const cardId = `card-${name}`;
-        setCardState(cardId, 'fail');
-        const cardEl = $(cardId);
-        if (cardEl) {
-          cardEl.querySelectorAll('.list-mono').forEach(el => { el.textContent = '\u2014'; });
-          cardEl.querySelectorAll('.stat-num').forEach(el => { el.textContent = '0'; el._lastVal = 0; });
-        }
-        if (name === 'scan') {
-          $('findings-count').textContent = '0 total';
-          $('findings-list').innerHTML = '<div class="empty-state">No scan data yet.</div>';
-        }
-      } catch {}
+function sparkline(hist) {
+  const runs = Array.isArray(hist) ? hist.slice(-20) : [];
+  if (runs.length < 2) return '';
+  const vals = runs.map(r => (r.changes || []).filter(c => !(c.actions || []).every(a => a === 'no-op')).length);
+  const max = Math.max(1, ...vals), W = 300, H = 56, step = W / (vals.length - 1);
+  const pts = vals.map((v, i) => [i * step, H - 6 - (v / max) * (H - 14)]);
+  const path = pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(' ');
+  return `<figure class="spark"><svg viewBox="-4 0 ${W + 8} ${H}" preserveAspectRatio="none" role="img" aria-label="Drift changes over the last ${vals.length} runs">
+      <path class="spark-area" d="${path} L${W} ${H} L0 ${H} Z"/><path class="spark-line" d="${path}"/>
+      ${pts.map((p, i) => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="3.5"><title>${fmtDate(parseTs(runs[i].timestamp))}: ${plural(vals[i], 'change')}</title></circle>`).join('')}
+    </svg><figcaption><span>${fmtDate(parseTs(runs[0].timestamp)).split(',')[0]}</span><span>Changes per check · max ${max}</span><span>latest</span></figcaption></figure>`;
+}
+function driftCard(cfg, dr, hist) {
+  const t = parseTs(dr?.timestamp);
+  let body, tone = '';
+  if (isErr(dr) || dr.result === undefined) body = empty('No drift check yet.', `scripts/drift-check${cfg.key === 'azure' ? '-azure' : ''}.sh`);
+  else {
+    const cls = dr.result === 'no_drift' ? 'no_drift' : dr.classification;
+    const [tn, label, txt] = DRIFT_TEXT[cls] || ['warn', 'Drift detected', 'The emulator differs from the code.'];
+    tone = tn === 'bad' ? 'bad' : tn === 'warn' ? 'warn' : '';
+    const changes = (dr.changes || []).filter(c => !(c.actions || []).every(a => a === 'no-op'));
+    const row = c => { const [k, l] = changeKind(c.actions); return `<li><span class="tag tag--${k}">${l}</span><code title="${esc(c.address)}">${esc(shortAddr(c.address))}</code></li>`; };
+    const pending = (dr.pending_growth || []).length;
+    body = `<div class="drift-top"><span class="status status--${tn}">${esc(label)}</span><p>${esc(txt)}</p></div>
+      ${sparkline(hist)}
+      ${changes.length ? `<ul class="changes">${changes.slice(0, 4).map(row).join('')}</ul>
+        ${changes.length > 4 ? `<details class="more"><summary>Show all ${changes.length} changes</summary><ul class="changes">${changes.slice(4).map(row).join('')}</ul></details>` : ''}` : ''}
+      ${pending ? `<p class="small muted">${plural(pending, 'resource')} not created yet — that is rollout, not drift.</p>` : ''}`;
+  }
+  return card({ id: 'c-drift', ic: 'git', title: 'Infrastructure drift', sub: 'Does the running environment still match the code?', body, t, src: 'local', cfg, run: 'drift', wide: true, tone });
+}
+function agentCard(cfg, ag) {
+  const arr = Array.isArray(ag) ? ag : [];
+  const events = arr.filter(e => e.kind !== 'heartbeat');
+  const hb = arr.filter(e => e.kind === 'heartbeat').pop();
+  const t = parseTs((hb || events[events.length - 1])?.timestamp);
+  let body;
+  if (!arr.length) body = empty('The agent has not run yet.', `scripts/agent-loop${cfg.key === 'azure' ? '-azure' : ''}.sh`);
+  else {
+    const dedup = [];
+    for (const e of events.slice().reverse()) {
+      const p = dedup[dedup.length - 1];
+      if (p && p.kind === e.kind && p.action === e.action && p.reason === e.reason) p.n++;
+      else if (dedup.length < 4) dedup.push({ ...e, n: 1 });
     }
+    body = `<ol class="timeline">${dedup.map(e => {
+      const [tn, title, txt] = friendlyAgent(e);
+      return `<li class="tl tl--${tn}" title="${esc(`${e.kind}.${e.action}: ${e.reason || ''}`)}">
+        <span class="tl-dot"></span><div><b>${esc(title)}</b>${e.n > 1 ? ` <span class="tag">×${e.n}</span>` : ''}
+        <p class="muted">${esc(txt)}</p><time>${esc(fmtDate(parseTs(e.timestamp)))}</time></div></li>`;
+    }).join('') || '<li class="muted">Only heartbeats so far — nothing needed fixing.</li>'}</ol>`;
   }
-  updateLatestTs([snap.scan, snap.deploy, snap.growth, snap.verify, snap.drift, snap.agent]);
-
-  // Show spinner on cards whose script is currently running
-  const running = snap._running || {};
-  Object.keys(running).forEach(name => {
-    const pill = $(`pill-${name}`);
-    if (pill && running[name]) pill.classList.add('pill-running');
-  });
-  // Clear spinners for completed scripts
-  ['scan','deploy','verify','drift'].forEach(name => {
-    if (!running[name]) $(`pill-${name}`)?.classList.remove('pill-running');
-  });
+  return card({ id: 'c-agent', ic: 'bot', title: 'Auto-remediation agent', sub: 'Fixes only safe drift on its own; anything risky waits for a human.', body, t, src: 'local' });
 }
 
-function startSSE() {
+function findingsHTML(cfg, scan) {
+  const all = (!isErr(scan) && scan.findings) || [];
+  const order = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
+  const counts = all.reduce((a, f) => (a[f.severity] = (a[f.severity] || 0) + 1, a), {});
+  const chips = ['ALL', 'CRITICAL', 'HIGH', 'MEDIUM', 'LOW'].map(s =>
+    `<button class="fchip ${ui.sev === s ? 'on' : ''}" data-filter="${s}" aria-pressed="${ui.sev === s}">${s === 'ALL' ? 'All' : s[0] + s.slice(1).toLowerCase()} <span>${s === 'ALL' ? all.length : counts[s] || 0}</span></button>`).join('');
+  return `<section class="panel" id="findings" aria-labelledby="f-t">
+    <div class="panel-h"><div><h2 id="f-t">Security findings</h2><p class="muted">What tfsec found in the ${cfg.name} Terraform code. Click a row for details and a fix guide.</p></div></div>
+    <div class="toolbar"><div class="fchips" role="group" aria-label="Filter by severity">${chips}</div>
+      <label class="search">${icon('search')}<input id="fsearch" type="search" placeholder="Search findings…" value="${esc(ui.q)}" aria-label="Search findings"></label></div>
+    <div id="flist">${findingsList(cfg, all, order)}</div></section>`;
+}
+function findingsList(cfg, all, order) {
+  const q = ui.q.trim().toLowerCase();
+  const list = all.filter(f => (ui.sev === 'ALL' || f.severity === ui.sev) &&
+    (!q || `${f.description} ${f.rule_id} ${f.resource}`.toLowerCase().includes(q)))
+    .sort((a, b) => order[a.severity] - order[b.severity]);
+  if (!all.length) return empty('No findings — the code is clean. 🎉');
+  if (!list.length) return empty('No findings match this filter.');
+  const groups = {};
+  list.forEach(f => (groups[category(f.resource, cfg.map)] ||= []).push(f));
+  return Object.entries(groups).map(([g, fs]) => `<div class="fgroup"><h3>${esc(g)} <span>${fs.length}</span></h3>
+    ${fs.map(f => `<details class="finding"><summary><span class="badge badge--${f.severity.toLowerCase()}">${f.severity[0] + f.severity.slice(1).toLowerCase()}</span>
+      <span class="f-desc">${esc(f.description)}</span>${icon('chevron', 'chev')}</summary>
+      <div class="f-body"><dl><div><dt>Rule</dt><dd><code>${esc(f.rule_id)}</code></dd></div>
+        <div><dt>Resource</dt><dd><code>${esc(f.resource)}</code></dd></div>${f.line ? `<div><dt>Line</dt><dd>${esc(f.line)}</dd></div>` : ''}</dl>
+        <a class="btn btn--ghost btn--sm" href="https://avd.aquasec.com/misconfig/${esc(String(f.rule_id).toLowerCase())}" target="_blank" rel="noopener">Fix guide ${icon('ext')}</a></div></details>`).join('')}</div>`).join('');
+}
+
+function renderCloud(cfg, d) {
+  const old = ['deploy', 'verify', 'drift', 'agent', ...(ciUpdates(cfg, 'growth') ? [] : ['growth'])].map(k => parseTs(k === 'agent' ? (Array.isArray(d.agent) ? d.agent[d.agent.length - 1]?.timestamp : null) : d[k]?.timestamp)).filter(Boolean);
+  const oldest = old.length ? Math.max(...old) : null;
+  const notice = oldest && Date.now() - oldest > 14 * DAY
+    ? `<p class="notice">${icon('info')}<span>CI refreshes the <b>security scan</b>${cfg.key === 'aws' ? ' and <b>rollout</b>' : ''} automatically. The other cards show the last <b>local run</b> against the emulator (${esc(fmtDate(oldest).split(',')[0])}) and update when the scripts are run again.</span></p>` : '';
+  $('#main').innerHTML = `${heroHTML(cfg, d)}${sevTilesHTML(d.scan)}
+    <div class="sec-h"><h2>Environment health</h2><p class="muted">The ${cfg.name} emulator (${cfg.emulator}, port ${cfg.port}).</p></div>${notice}
+    <div class="grid">${growthCard(cfg, d.growth)}${verifyCard(cfg, d.verify)}${deployCard(cfg, d.deploy)}${driftCard(cfg, d.drift, d.driftHist)}${agentCard(cfg, d.agent)}</div>
+    ${findingsHTML(cfg, d.scan)}`;
+  wireCloud(cfg, d);
+}
+function wireCloud(cfg, d) {
+  const all = (!isErr(d.scan) && d.scan.findings) || [];
+  const order = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
+  const redraw = () => {
+    $('#flist').innerHTML = findingsList(cfg, all, order);
+    $$('.fchip').forEach(b => { const on = b.dataset.filter === ui.sev; b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); });
+  };
+  $$('.fchip').forEach(b => b.onclick = () => { ui.sev = b.dataset.filter; redraw(); });
+  $$('.sev').forEach(b => b.onclick = () => { ui.sev = b.dataset.sev; redraw(); $('#findings').scrollIntoView({ behavior: 'smooth' }); });
+  const s = $('#fsearch');
+  if (s) s.oninput = () => { ui.q = s.value; $('#flist').innerHTML = findingsList(cfg, all, order); };
+  wireRunButtons();
+}
+
+// ── overview page ───────────────────────────────────────────
+function overviewCard(cfg, d) {
+  const g = gateState(d.scan);
+  const c = (!isErr(d.scan) && d.scan.counts) || {};
+  const gr = d.growth && !isErr(d.growth) ? d.growth : null;
+  const n = gr ? (gr.status === 'complete' ? gr.total_queued : gr.applied_count || 0) : 0;
+  return `<a class="ov ov--${g.state}" href="/${cfg.key}/">
+    <div class="ov-h"><span class="ov-cloud">${icon('cloud')} ${cfg.name}</span>
+      <span class="status status--${g.state === 'pass' ? 'ok' : g.state === 'fail' ? 'bad' : 'muted'}">${g.state === 'pass' ? 'Passing' : g.state === 'fail' ? 'Blocked' : 'No data'}</span></div>
+    <h2>${esc(g.title)}</h2><p class="muted ov-txt">${esc(g.text)}</p>
+    <div class="ov-sev">${['critical', 'high', 'medium', 'low'].map(k => `<span class="mini mini--${k}"><b>${c[k] || 0}</b>${k}</span>`).join('')}</div>
+    <div class="ov-foot">${gr ? `<div class="ov-roll">${ring(n, gr.total_queued, 'brand')}<div><b>${n} / ${gr.total_queued}</b><span class="muted">rolled out</span></div></div>` : '<span></span>'}
+      <span class="ov-go">Open ${cfg.name} ${icon('arrow')}</span></div></a>`;
+}
+function renderOverview(aws, az) {
+  $('#main').innerHTML = `<section class="intro">
+      <p class="eyebrow">Shift-left infrastructure security</p>
+      <h1>Insecure Terraform never reaches the cloud.</h1>
+      <p class="lead">Every change is scanned by <b>tfsec</b>. HIGH or CRITICAL issues block the deploy; everything else is applied to local AWS and Azure emulators — no real cloud, no cost.</p>
+    </section>
+    <div class="ov-grid">${overviewCard(CLOUDS.aws, aws)}${overviewCard(CLOUDS.azure, az)}</div>
+    <section class="panel how"><div class="panel-h"><div><h2>How it works</h2><p class="muted">From pull request to emulator, with a hard security stop in between.</p></div></div>
+      <ol class="steps">
+        <li>${icon('git')}<b>1 · Push</b><span>A pull request or the scheduled CI run starts the pipeline.</span></li>
+        <li>${icon('shield')}<b>2 · Gate</b><span>tfsec scans the Terraform. HIGH / CRITICAL findings stop here.</span></li>
+        <li>${icon('rocket')}<b>3 · Roll out</b><span>Code that passes is applied to the floci emulators, one resource at a time.</span></li>
+        <li>${icon('bot')}<b>4 · Watch</b><span>Health checks, drift detection and a bounded agent keep it in sync.</span></li>
+      </ol>
+      <img class="diagram" src="/pipeline.svg" alt="Pipeline diagram: push, tfsec gate, blocked or terraform apply to AWS and Azure emulators, dashboard" width="880" height="270" loading="lazy"></section>`;
+}
+
+// ── data refresh / live mode ────────────────────────────────
+let state = {};
+async function refresh(manual = false) {
+  try {
+    if (PAGE === 'overview') {
+      const [aws, az] = await Promise.all([loadCloud(CLOUDS.aws), loadCloud(CLOUDS.azure)]);
+      state = { aws, azure: az };
+      if (!document.querySelector('details[open]')) renderOverview(aws, az);
+      lastCiTs = Math.max(...[aws.scan, aws.growth, az.scan, az.growth].map(x => parseTs(x?.timestamp) || 0)) || null;
+      checkNetwork([aws.scan, az.scan]);
+    } else {
+      const cfg = CLOUDS[PAGE];
+      const d = await loadCloud(cfg);
+      applyCloud(cfg, d);
+    }
+    paintSync();
+    if (manual) announce('Dashboard refreshed');
+  } catch (e) { console.error('[dashboard] refresh failed', e); }
+}
+function applyCloud(cfg, d) {
+  state = d;
+  // Don't yank the page while the user has a finding expanded or is typing.
+  const busy = document.querySelector('.finding[open], .more[open]') || document.activeElement?.id === 'fsearch';
+  if (!busy || !$('#findings')) renderCloud(cfg, d);
+  lastCiTs = Math.max(parseTs(d.scan?.timestamp) || 0, parseTs(d.growth?.timestamp) || 0) || null;
+  checkNetwork([d.scan]);
+}
+function checkNetwork(xs) {
+  const t = $('#toast');
+  if (xs.every(x => x && x.__networkError)) { t.textContent = 'Can’t reach the dashboard data — retrying…'; t.hidden = false; }
+  else t.hidden = true;
+}
+const announce = m => { const el = $('#aria-live'); if (el) el.textContent = m; };
+
+function startLive(cfg) {
   const es = new EventSource(`${DATA_SERVER}/live`);
-
-  es.onopen = () => {
-    _sseActive = true;
-    clearInterval(_pollTimer);
-    _pollTimer = null;
-    if (_modeEl) { _modeEl.textContent = 'LIVE ●'; _modeEl.classList.add('live'); }
-    if (liveEl) liveEl.textContent = 'Live data stream connected.';
-    console.log('[dashboard] SSE connected — 1s live mode');
-  };
-
-  es.onmessage = e => {
+  es.onopen = () => { const b = $('#live-badge'); if (b) b.hidden = false; };
+  es.onmessage = async e => {
     try {
-      const snap = JSON.parse(e.data);
-      applySnapshot(snap);
-      if (liveEl) liveEl.textContent = `Live — ${fmtTs(new Date().toISOString())}`;
-    } catch (err) {
-      console.warn('[dashboard] SSE parse error:', err);
-    }
+      const s = JSON.parse(e.data);
+      const d = { scan: s.scan, deploy: s.deploy, growth: s.growth, verify: s.verify, drift: s.drift, agent: s.agent, driftHist: state.driftHist };
+      applyCloud(cfg, d); paintSync();
+      Object.entries(s._running || {}).forEach(([k, on]) => $$(`[data-run="${k}"]`).forEach(b => b.classList.toggle('running', !!on)));
+    } catch (err) { console.warn('[dashboard] SSE parse error', err); }
   };
-
-  es.onerror = () => {
-    if (_sseActive) {
-      _sseActive = false;
-      if (_modeEl) { _modeEl.textContent = 'POLLING'; _modeEl.classList.remove('live'); }
-      console.warn('[dashboard] SSE disconnected — falling back to polling');
-    }
-    es.close();
-    // Retry SSE after 5 s, in case the server was restarted
-    setTimeout(startSSE, 5_000);
-    // Start polling immediately so the UI doesn't go stale
-    if (!_pollTimer) startPolling();
-  };
+  es.onerror = () => { const b = $('#live-badge'); if (b) b.hidden = true; es.close(); setTimeout(() => startLive(cfg), 5000); };
 }
 
-function startPolling() {
-  if (_pollTimer) return;
-  fetchAllAndAnnounce();
-  _pollTimer = setInterval(fetchAllAndAnnounce, REFRESH_MS);
-  if (_modeEl) { _modeEl.textContent = 'POLLING'; _modeEl.classList.remove('live'); }
-}
-
-// ── Authenticated actions against the local data-server ─────
-// State-changing endpoints are POST-only and need a per-process token
-// (X-Floci-Token) that data-server.py only hands to allowed origins.
-let _actionToken = null;
+// Token-protected POSTs to the local data-server (see scripts/data-server.py).
+let token = null;
 async function serverAction(path, retried = false) {
-  if (!_actionToken) {
+  if (!token) {
     const s = await fetch(`${DATA_SERVER}/session`);
     if (!s.ok) throw new Error(`session HTTP ${s.status}`);
-    _actionToken = (await s.json()).token;
+    token = (await s.json()).token;
   }
-  let r = await fetch(`${DATA_SERVER}${path}`, {
-    method: 'POST',
-    headers: { 'X-Floci-Token': _actionToken },
-  });
-  if (r.status === 401 && !retried) { // server restarted → token rotated
-    _actionToken = null;
-    return serverAction(path, true);
-  }
+  const r = await fetch(`${DATA_SERVER}${path}`, { method: 'POST', headers: { 'X-Floci-Token': token } });
+  if (r.status === 401 && !retried) { token = null; return serverAction(path, true); }
   return r;
 }
-
-// ── Pipeline trigger button ─────────────────────────────────
-const pipelineBtn = $('pipeline-trigger-btn');
-if (pipelineBtn) {
-  pipelineBtn.addEventListener('click', async () => {
-    pipelineBtn.disabled = true;
-    pipelineBtn.textContent = '\u23f3 triggering\u2026';
-    try {
-      const r = await serverAction('/trigger');
-      const j = await r.json();
-      if (j.triggered) {
-        pipelineBtn.textContent = '\u2713 triggered';
-        pipelineBtn.classList.add('triggered');
-        setTimeout(() => {
-          pipelineBtn.textContent = '\u25ba Pipeline';
-          pipelineBtn.classList.remove('triggered');
-          pipelineBtn.disabled = false;
-        }, 4000);
-      } else {
-        pipelineBtn.textContent = '\u26a0 failed';
-        console.warn('[dashboard] pipeline trigger failed:', j);
-        setTimeout(() => { pipelineBtn.textContent = '\u25ba Pipeline'; pipelineBtn.disabled = false; }, 3000);
-      }
-    } catch (e) {
-      pipelineBtn.textContent = '\u26a0 server offline';
-      console.warn('[dashboard] /trigger failed:', e);
-      setTimeout(() => { pipelineBtn.textContent = '\u25ba Pipeline'; pipelineBtn.disabled = false; }, 3000);
-    }
-  });
+async function runAction(btn, path, okMsg) {
+  const html = btn.innerHTML;
+  btn.disabled = true; btn.classList.add('running');
+  try {
+    const r = await serverAction(path);
+    const j = await r.json().catch(() => ({}));
+    toast(r.ok && (j.started || j.triggered || j.already_running) ? (j.already_running ? 'Already running' : okMsg) : 'Request failed');
+  } catch { toast('Local data-server is not running (scripts/data-server.py)'); }
+  setTimeout(() => { btn.disabled = false; btn.classList.remove('running'); btn.innerHTML = html; }, 2500);
+}
+function wireRunButtons() {
+  $$('[data-run]').forEach(b => b.onclick = () => runAction(b, `/run/${encodeURIComponent(b.dataset.run)}`, `Started ${b.dataset.run}`));
+}
+let toastTimer;
+function toast(msg) {
+  const t = $('#toast'); t.textContent = msg; t.hidden = false;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, 4000);
 }
 
-// ── Run-button wiring ─────────────────────────────────────
-// Any element with data-run="scan|verify|drift|deploy" calls
-// the data-server /run/<script> endpoint on click.
-document.querySelectorAll('[data-run]').forEach(btn => {
-  btn.addEventListener('click', async () => {
-    const name = btn.dataset.run;
-    if (!name) return;
-    try {
-      const r = await serverAction(`/run/${encodeURIComponent(name)}`);
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const j = await r.json();
-      if (j.already_running) {
-        console.log(`[dashboard] ${name} already running`);
-      } else if (j.started) {
-        const pill = $(`pill-${name}`);
-        if (pill) pill.classList.add('pill-running');
-        console.log(`[dashboard] ${name} started`);
-      } else {
-        console.warn(`[dashboard] /run/${name} failed:`, j);
-      }
-    } catch (e) {
-      console.warn(`[dashboard] run button (${name}) failed — server not running?`, e);
-    }
-  });
-});
-
-// ── Boot sequence ─────────────────────────────────────────
-// /aws and /azure are now real, separate pages (not a client-side tab
-// switch) sharing this one app.js. Detect which page loaded it by
-// checking for that page's own scan card, rather than a body data
-// attribute -- same defensive existence-check style already used
-// throughout this file (e.g. `if (pipelineBtn) ...`).
-const HAS_AWS_PAGE   = !!$('card-scan');
-const HAS_AZURE_PAGE = !!$('card-scan-azure');
-
-// On Cloudflare Pages (HTTPS) the browser blocks HTTP localhost
-// as mixed content — EventSource never fires onerror cleanly,
-// so the fallback never starts. Gate SSE on hostname.
-const IS_LOCAL = ['localhost', '127.0.0.1', ''].includes(location.hostname);
-
-// Hide localhost-only controls on remote (Pages) deployments
-if (!IS_LOCAL) {
-  document.querySelectorAll('[data-run], #pipeline-trigger-btn').forEach(el => {
-    el.style.display = 'none';
-  });
-}
-
-// Safe to call regardless of which page loaded this script -- each
-// sparkline render is a no-op if its target <svg> isn't on the page.
-fetchHistories();
-setInterval(fetchHistories, HISTORY_POLL_MS);
-
-if (HAS_AWS_PAGE) {
-  // Always do an immediate file fetch so the dashboard isn't blank.
-  fetchAllAndAnnounce();
-
-  if (IS_LOCAL) {
-    // Local dev: use SSE for 1s live updates.
-    startSSE();
-  } else {
-    // Cloudflare Pages / any remote host: pure file polling.
-    // No localhost server is reachable; mixed-content blocks HTTP anyway.
-    startPolling();
-    if (_modeEl) { _modeEl.textContent = 'POLLING'; _modeEl.classList.remove('live'); }
-  }
-}
-
-if (HAS_AZURE_PAGE) {
-  // Azure page: independent poll cycle, same cadence as AWS's fallback
-  // polling. No SSE path -- data-server.py's live snapshot only knows
-  // about the AWS files.
-  fetchAllAzure();
-  setInterval(fetchAllAzure, REFRESH_MS);
-  if (_modeEl) { _modeEl.textContent = 'POLLING'; _modeEl.classList.remove('live'); }
-}
-
-setInterval(paintStale, 1000);
-
-// Sync dot is a click-to-refresh affordance. Make it accessible.
-// Dispatches to whichever page actually loaded -- calling AWS's refresh
-// on the Azure page (or vice versa) would just throw caught-but-spurious
-// console errors against IDs that don't exist on that page.
-function refreshCurrentPage() {
-  if (HAS_AWS_PAGE) return fetchAllAndAnnounce();
-  if (HAS_AZURE_PAGE) return fetchAllAzure();
-}
-const syncEl = $('sync-status');
-if (syncEl) {
-  syncEl.setAttribute('role', 'button');
-  syncEl.setAttribute('tabindex', '0');
-  syncEl.setAttribute('aria-label', 'Refresh dashboard');
-  syncEl.addEventListener('click', e => { e.preventDefault(); refreshCurrentPage(); });
-  syncEl.addEventListener('keydown', e => {
-    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); refreshCurrentPage(); }
-  });
-}
+// ── boot ────────────────────────────────────────────────────
+renderTopbar();
+renderFoot();
+refresh();
+setInterval(refresh, REFRESH_MS);
+setInterval(paintSync, 30_000);
+if (IS_LOCAL && CLOUDS[PAGE]?.live) startLive(CLOUDS[PAGE]);
