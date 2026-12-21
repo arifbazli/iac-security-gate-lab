@@ -101,7 +101,7 @@ services:
   floci-az:
     container_name: floci-az
     # Pinned by digest (tag 0.17.0) — see floci-core above.
-    image: docker.io/floci/floci-az:0.17.0@sha256:40f1bbf1ef13569c6eacb47e565bf4cd28785ca833208dcc074910e13aec64ea
+    image: docker.io/floci/floci-az:0.20.0@sha256:8e1a114d6c322691e48880dfb8f52b42b62808d86366b962621f948b0aa637f3
     network_mode: host
     restart: unless-stopped
     environment:
